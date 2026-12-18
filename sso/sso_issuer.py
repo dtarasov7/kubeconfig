@@ -23,7 +23,7 @@ from issuer_common import issue_kubeconfig, load_config, log_startup, page, serv
 
 
 LOG = logging.getLogger(__name__)
-VERSION = "v1.2.0"
+VERSION = "v1.3.0"
 render_page = partial(page, version=VERSION)
 SUBJECT = re.compile(r"[\x21-\x7e]{1,255}")
 COOKIE = "kubeconfig-sso"

@@ -4,7 +4,7 @@
 
 Здесь два разных объекта. **Kerberos-билет** получает и отправляет `curl.exe` автоматически. **Одноразовый код** из 24 символов возвращает Python после проверки билета. Именно этот код Иванов копирует из PowerShell в веб-форму. [Схема входа в PlantUML](kerberos-login.puml)
 
-Версия `v1.2.0` отображается внизу веб-страницы и записывается в журнал при запуске. [История версий](CHANGELOG.md)
+Версия `v1.3.0` отображается внизу веб-страницы и записывается в журнал при запуске. [История версий](CHANGELOG.md)
 
 ## Действия Иванова на rd02.xx.local
 
@@ -61,7 +61,7 @@ setspn -Q HTTP/config.xx.local
 
 ### На config.xx.local — установка keytab и сервиса
 
-Используйте [шаблон INI](issuer.ini.example) и [шаблон nginx](nginx.conf.example) из этого каталога. В них уже подставлено имя `config.xx.local`. Для обновления установленного сервиса скопируйте `kerberos/kerberos_issuer.py` и `issuer_common.py` в `/opt/kubeconfig-kerberos/` и перезапустите `kubeconfig-kerberos`. Проверьте строку `Kubeconfig issuer (kerberos) v1.2.0 started` в `journalctl -u kubeconfig-kerberos`.
+Используйте [шаблон INI](issuer.ini.example) и [шаблон nginx](nginx.conf.example) из этого каталога. В них уже подставлено имя `config.xx.local`. Для обновления установленного сервиса скопируйте `kerberos/kerberos_issuer.py` и `issuer_common.py` в `/opt/kubeconfig-kerberos/` и перезапустите `kubeconfig-kerberos`. Проверьте строку `Kubeconfig issuer (kerberos) v1.3.0 started` в `journalctl -u kubeconfig-kerberos`.
 
 Для новой установки нужны Python 3.8 с `venv`, OpenSSL, systemd, nginx и MIT Kerberos. Python-пакеты указаны в [requirements.txt](requirements.txt). Для сборки `gssapi` из исходников нужны компилятор C, заголовки Python 3.8 и пакет разработки MIT Kerberos с `krb5-config`. В Debian-подобных системах это обычно `build-essential`, `python3.8-dev` и `libkrb5-dev`. [Версия python-gssapi для Python 3.8](https://pypi.org/project/gssapi/1.9.0/)
 

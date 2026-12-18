@@ -11,7 +11,7 @@ from issuer_common import valid_username, validate_file, serve_backend
 
 
 MAX_FORM_BYTES = 8192
-VERSION = "v1.2.0"
+VERSION = "v1.3.0"
 LOG = logging.getLogger(__name__)
 page = partial(render_page, version=VERSION)
 FORM = """
@@ -27,8 +27,24 @@ FORM = """
 """
 
 
+class DirectoryError(Exception):
+    """Сбой LDAP с указанием этапа и результата операции."""
+
+    def __init__(self, stage, result=None):
+        """Сохранить этап stage (str) и результат result (dict или None)."""
+        super().__init__(stage)
+        self.stage = stage
+        self.result = result or {}
+
+
+def directory_failure(stage, exc):
+    """Вернуть DirectoryError для исключения exc на этапе stage (str)."""
+    return DirectoryError(stage, {"result": getattr(exc, "result", None),
+                                  "description": getattr(exc, "description", None)})
+
+
 def authenticate(ad, username, password):
-    """Найти учётную запись в AD и проверить пароль через LDAPS.
+    """Найти учётную запись в AD и проверить пароль через LDAP или LDAPS.
 
     Параметры
         ad (SectionProxy) — настройки сервера, ветки поиска и сервисной учётной записи.
@@ -37,7 +53,7 @@ def authenticate(ad, username, password):
     Возвращает
         str с именем sAMAccountName из AD или None при отказе либо неоднозначном поиске.
     Исключения
-        LDAPException или OSError при сбое обращения к каталогу.
+        DirectoryError при сбое обращения к каталогу.
     """
     from ldap3 import NONE, SIMPLE, SUBTREE, Connection, Server, Tls
     from ldap3.core.exceptions import LDAPException
@@ -52,40 +68,99 @@ def authenticate(ad, username, password):
                     get_info=NONE, connect_timeout=5)
     options = dict(authentication=SIMPLE, auto_referrals=False, receive_timeout=5,
                    check_names=False)
-    lookup = Connection(server, user=ad["bind_dn"], password=ad["bind_password"], **options)
+    lookup = None
+    stage = "Вход служебной учётной записи в AD"
     try:
+        lookup = Connection(server, user=ad["bind_dn"], password=ad["bind_password"], **options)
         if not lookup.bind():
-            raise LDAPException("Directory lookup bind failed")
+            raise DirectoryError(stage, lookup.result)
+        stage = "Поиск учётной записи в AD"
         account_filter = f"(sAMAccountName={escape_filter_chars(username)})"
         lookup.search(ad["base_dn"], f"(&(objectCategory=person)(objectClass=user){account_filter})",
                       search_scope=SUBTREE, attributes=["sAMAccountName"],
                       size_limit=2, time_limit=5)
-        result = lookup.result["result"]
+        result = (lookup.result or {}).get("result")
         if result == 4:  # Число найденных записей превысило лимит поиска LDAP.
             return None
         if result != 0:
-            raise LDAPException("Directory search failed")
+            raise DirectoryError(stage, lookup.result)
         entries = [item for item in lookup.response if item["type"] == "searchResEntry"]
         if len(entries) != 1:
             return None
         entry = entries[0]
-        names = next((values for attr, values in entry["attributes"].items()
+        # Читаем исходное значение LDAP, чтобы не зависеть от форматирования ldap3.
+        names = next((values for attr, values in entry["raw_attributes"].items()
                       if attr.lower() == "samaccountname"), [])
-        if len(names) != 1 or not valid_username(names[0]) or not entry["dn"]:
+        if len(names) != 1 or not entry["dn"]:
             return None
+        try:
+            account_name = names[0].decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+        if not valid_username(account_name):
+            return None
+    except (LDAPException, OSError) as exc:
+        raise directory_failure(stage, exc) from exc
     finally:
-        lookup.unbind()
+        close_directory(lookup, stage)
 
     # Проверяем пароль именно для DN найденной записи.
-    login = Connection(server, user=entry["dn"], password=password, **options)
+    login = None
+    stage = "Проверка пароля пользователя в AD"
     try:
+        login = Connection(server, user=entry["dn"], password=password, **options)
         if login.bind():
-            return names[0]
-        if login.result["result"] == 49:  # AD отклонил пароль или вход для этой записи.
+            return account_name
+        if (login.result or {}).get("result") == 49:  # AD отклонил пароль или вход для этой записи.
+            LOG.info("AD rejected user bind (LDAP 49)")
             return None
-        raise LDAPException("User bind failed")
+        raise DirectoryError(stage, login.result)
+    except (LDAPException, OSError) as exc:
+        raise directory_failure(stage, exc) from exc
     finally:
-        login.unbind()
+        close_directory(login, stage)
+
+
+def close_directory(connection, stage):
+    """Закрыть connection (Connection или None), сохранив исходную ошибку этапа stage (str)."""
+    from ldap3.core.exceptions import LDAPException
+
+    if connection is not None:
+        try:
+            connection.unbind()
+        except (LDAPException, OSError) as exc:
+            LOG.warning("LDAP unbind failed stage=%r type=%s", stage, type(exc).__name__)
+
+
+def report_directory_error(ad, exc, password):
+    """Записать диагностику LDAP и вернуть безопасное сообщение для веб-формы.
+
+    ad (SectionProxy) содержит адрес AD, exc (Exception) — ошибку,
+    password (str) — пароль, который нужно исключить из журнала.
+    """
+    cause = exc.__cause__ or exc
+    if not isinstance(exc, DirectoryError):
+        exc = directory_failure("Настройка подключения к AD", exc)
+    result = exc.result
+    code = result.get("result")
+    protocol = "LDAPS" if ad.getboolean("tls", fallback=True) else "LDAP без TLS"
+    details = str(result.get("message") or (str(cause) if cause is not exc else ""))
+    for secret in (ad["bind_password"], password):
+        if secret:
+            details = details.replace(secret, "[скрыто]")
+    LOG.error("AD failure stage=%r transport=%r host=%r port=%s result=%r description=%r type=%s detail=%r",
+              exc.stage, protocol, ad["host"], ad["port"], code, result.get("description"),
+              type(cause).__name__, details[:1500])
+    hints = {
+        8: "Контроллер требует более защищённый способ входа. Проверьте политику LDAP signing и настройку LDAPS.",
+        13: "Контроллер требует шифрование. Проверьте настройку LDAPS.",
+        32: "Проверьте базу поиска [ad] base_dn.",
+        49: "Контроллер отклонил вход служебной учётной записи. Проверьте её настройки и состояние.",
+        50: "Проверьте права служебной учётной записи на поиск в каталоге.",
+    }
+    hint = hints.get(code, "Проверьте адрес, порт, режим TLS и доступность контроллера. Подробности в журнале сервиса.")
+    status = f"Код LDAP {code}" if isinstance(code, int) else type(cause).__name__
+    return f"{exc.stage} — ошибка ({protocol}, порт {ad['port']}, {status}). {hint}"
 
 
 def read_credentials(environ):
@@ -154,8 +229,18 @@ def create_app(config=None):
         if environ["REQUEST_METHOD"] != "POST":
             return page(start_response, HTTPStatus.METHOD_NOT_ALLOWED,
                         "<p>Метод недоступен.</p>", [("Allow", "GET, POST")])
-        if environ.get("HTTP_ORIGIN") != config["web"]["origin"]:
-            return page(start_response, HTTPStatus.FORBIDDEN, "<p>Запрос отклонён.</p>")
+        origin = environ.get("HTTP_ORIGIN")
+        expected = config["web"]["origin"]
+        if origin != expected:
+            received = origin[:512] if origin else "заголовок отсутствует"
+            LOG.warning("Origin rejected expected=%r received=%r", expected, received)
+            reason = ("Браузер прислал Origin, который отличается от настройки [web] origin."
+                      if origin else "В запросе отсутствует заголовок Origin.")
+            return page(start_response, HTTPStatus.FORBIDDEN,
+                        f"<p>{reason}</p><p>Получено <code>{html.escape(received)}</code>. "
+                        f"Ожидается <code>{html.escape(expected)}</code>.</p>"
+                        '<p>Откройте форму по настроенному адресу. Если адрес совпадает, '
+                        'проверьте передачу заголовка Origin через nginx.</p>')
         if environ.get("CONTENT_TYPE", "").split(";", 1)[0] != "application/x-www-form-urlencoded":
             return page(start_response, HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "<p>Откройте форму входа.</p>")
 
@@ -166,9 +251,9 @@ def create_app(config=None):
 
         try:
             username = authenticate(ad, username, password)
-        except (LDAPException, OSError) as exc:
-            LOG.error("Active Directory request failed (%s)", type(exc).__name__)
-            return page(start_response, HTTPStatus.SERVICE_UNAVAILABLE, "<p>Active Directory недоступен.</p>" + FORM)
+        except (DirectoryError, LDAPException, OSError) as exc:
+            message = report_directory_error(ad, exc, password)
+            return page(start_response, HTTPStatus.SERVICE_UNAVAILABLE, f"<p>{html.escape(message)}</p>" + FORM)
         if username is None:
             return page(start_response, HTTPStatus.FORBIDDEN, "<p>Имя или пароль не подтверждены.</p>" + FORM)
 
