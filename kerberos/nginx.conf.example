@@ -2,7 +2,7 @@
 limit_req_zone $binary_remote_addr zone=kubeconfig_kerberos:1m rate=20r/m;
 
 upstream kubeconfig_kerberos_ui {
-    server unix:/run/kubeconfig-kerberos/backend.sock;
+    server 127.0.0.1:8444;
 }
 
 server {
@@ -14,7 +14,7 @@ server {
     large_client_header_buffers 4 32k;
     add_header Strict-Transport-Security "max-age=31536000" always;
 
-    # Имя из SAN сертификата Gunicorn. Соединение идёт через Unix-сокет.
+    # Имя из SAN сертификата Gunicorn. Соединение идёт по TCP.
     proxy_ssl_name kubeconfig-backend.config.xx.local;
     proxy_ssl_server_name on;
     proxy_ssl_protocols TLSv1.2 TLSv1.3;
@@ -31,7 +31,7 @@ server {
         proxy_cache off;
         proxy_next_upstream off;
         proxy_read_timeout 65s;
-        proxy_http_version 1.0;
+        proxy_http_version 1.1;
         proxy_pass_request_headers off;
         proxy_set_header Origin $http_origin;
         proxy_set_header Content-Type $content_type;
@@ -47,7 +47,7 @@ server {
         proxy_buffering off;
         proxy_cache off;
         proxy_next_upstream off;
-        proxy_http_version 1.0;
+        proxy_http_version 1.1;
         proxy_pass_request_headers off;
         proxy_set_header Authorization $http_authorization;
         proxy_set_header Origin $http_origin;

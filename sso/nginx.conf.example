@@ -1,12 +1,8 @@
-# Include in nginx's http context. Requires ngx_http_auth_request_module.
+# Include in http.
 limit_req_zone $binary_remote_addr zone=kubeconfig_sso:1m rate=20r/m;
 
 upstream kubeconfig_sso_backend {
-    server unix:/run/kubeconfig-sso/backend.sock;
-}
-
-upstream kubeconfig_sso_auth {
-    server 127.0.0.1:4180;
+    server 127.0.0.1:8445;
 }
 
 server {
@@ -26,54 +22,22 @@ server {
     proxy_ssl_verify_depth 3;
 
     proxy_pass_request_headers off;
-    proxy_http_version 1.0;
+    proxy_http_version 1.1;
     proxy_next_upstream off;
     proxy_cache off;
 
-    location = / {
-        auth_request /oauth2/auth;
-        auth_request_set $kubeconfig_subject $upstream_http_x_auth_request_user;
-        error_page 401 = @kubeconfig_sso_login;
-
+    location ~ ^/(callback)?$ {
+        # Код авторизации в URL не должен попадать в access.log.
+        access_log off;
         limit_req zone=kubeconfig_sso burst=15 nodelay;
         limit_req_status 429;
         client_max_body_size 1k;
         proxy_read_timeout 65s;
         proxy_buffering off;
+        proxy_set_header Connection close;
         proxy_set_header Origin $http_origin;
-        proxy_set_header X-Kubeconfig-Subject $kubeconfig_subject;
+        proxy_set_header Cookie $http_cookie;
         proxy_pass https://kubeconfig_sso_backend;
-    }
-
-    location @kubeconfig_sso_login {
-        absolute_redirect off;
-        return 302 /oauth2/start?rd=/;
-    }
-
-    location = /oauth2/auth {
-        internal;
-        proxy_method GET;
-        proxy_pass_request_body off;
-        proxy_set_header Content-Length "";
-        proxy_set_header Host $server_name;
-        proxy_set_header X-Forwarded-Host $server_name;
-        proxy_set_header X-Forwarded-Proto https;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header Cookie $http_cookie;
-        proxy_pass http://kubeconfig_sso_auth;
-    }
-
-    location ~ ^/oauth2/(start|callback)$ {
-        # Запрос callback содержит одноразовый код OIDC.
-        access_log off;
-        proxy_set_header Host $server_name;
-        proxy_set_header X-Forwarded-Host $server_name;
-        proxy_set_header X-Forwarded-Proto https;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header Cookie $http_cookie;
-        proxy_buffer_size 32k;
-        proxy_buffers 8 16k;
-        proxy_pass http://kubeconfig_sso_auth;
     }
 
     location / {

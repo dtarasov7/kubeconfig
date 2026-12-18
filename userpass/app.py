@@ -7,11 +7,11 @@ from http import HTTPStatus
 from urllib.parse import parse_qs
 
 from issuer_common import issue_kubeconfig, load_config, log_startup, page as render_page
-from issuer_common import valid_username, validate_file
+from issuer_common import valid_username, validate_file, serve_https
 
 
 MAX_FORM_BYTES = 8192
-VERSION = "v1.0.0"
+VERSION = "v1.1.0"
 LOG = logging.getLogger(__name__)
 page = partial(render_page, version=VERSION)
 FORM = """
@@ -112,9 +112,11 @@ def read_credentials(environ):
     return username, password
 
 
-def create_app():
+def create_app(config=None):
     """Инициализировать WSGI-приложение для входа по паролю AD.
 
+    Параметры
+        config (ConfigParser | None) — загруженная конфигурация или None для чтения INI.
     Возвращает
         Callable — обработчик запросов WSGI.
     Исключения
@@ -122,7 +124,8 @@ def create_app():
     """
     from ldap3.core.exceptions import LDAPException
 
-    config = load_config()
+    if config is None:
+        config = load_config()
     ad = config["ad"]
     if not 1 <= ad.getint("port") <= 65535:
         raise ValueError("[ad] invalid port")
@@ -178,3 +181,8 @@ def create_app():
 
     log_startup("userpass", VERSION)
     return application
+
+
+if __name__ == "__main__":
+    config = load_config()
+    serve_https(config["backend"], create_app(config))

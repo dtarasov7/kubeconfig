@@ -2,6 +2,12 @@
 # Browser origin, without a trailing slash. Omit the port for HTTPS on 443.
 origin = https://kubeconfig.example.com
 
+[backend]
+host = 127.0.0.1
+port = 8443
+certificate = /etc/kubeconfig-issuer/backend.fullchain.pem
+key = /etc/kubeconfig-issuer/backend.key
+
 [ad]
 host = dc01.example.com
 port = 636

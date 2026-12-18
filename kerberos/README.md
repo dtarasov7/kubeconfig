@@ -4,7 +4,7 @@
 
 Здесь два разных объекта. **Kerberos-билет** получает и отправляет `curl.exe` автоматически. **Одноразовый код** из 24 символов возвращает Python после проверки билета. Именно этот код Иванов копирует из PowerShell в веб-форму. [Схема входа в PlantUML](kerberos-login.puml)
 
-Версия `v1.0.0` отображается внизу веб-страницы и записывается в журнал при запуске. [История версий](CHANGELOG.md)
+Версия `v1.1.0` отображается внизу веб-страницы и записывается в журнал при запуске. [История версий](CHANGELOG.md)
 
 ## Действия Иванова на rd02.xx.local
 
@@ -61,16 +61,15 @@ setspn -Q HTTP/config.xx.local
 
 ### На config.xx.local — установка keytab и сервиса
 
-Используйте [шаблон INI](issuer.ini.example) и [шаблон nginx](nginx.conf.example) из этого каталога. В них уже подставлено имя `config.xx.local`. Для обновления установленного сервиса скопируйте `kerberos/kerberos_issuer.py` и `issuer_common.py` в `/opt/kubeconfig-kerberos/` и перезапустите `kubeconfig-kerberos`. Проверьте строку `Kubeconfig issuer (kerberos) v1.0.0 started` в `journalctl -u kubeconfig-kerberos`.
+Используйте [шаблон INI](issuer.ini.example) и [шаблон nginx](nginx.conf.example) из этого каталога. В них уже подставлено имя `config.xx.local`. Для обновления установленного сервиса скопируйте `kerberos/kerberos_issuer.py` и `issuer_common.py` в `/opt/kubeconfig-kerberos/` и перезапустите `kubeconfig-kerberos`. Проверьте строку `Kubeconfig issuer (kerberos) v1.1.0 started` в `journalctl -u kubeconfig-kerberos`.
 
 Для новой установки нужны Python 3.8 с `venv`, OpenSSL, systemd, nginx и MIT Kerberos. Python-пакеты указаны в [requirements.txt](requirements.txt). Для сборки `gssapi` из исходников нужны компилятор C, заголовки Python 3.8 и пакет разработки MIT Kerberos с `krb5-config`. В Debian-подобных системах это обычно `build-essential`, `python3.8-dev` и `libkrb5-dev`. [Версия python-gssapi для Python 3.8](https://pypi.org/project/gssapi/1.9.0/)
 
-Команды установки выполняются от root из корня репозитория на `config.xx.local`. Замените `nginx` в `usermod`, если рабочие процессы используют другое имя, например `www-data`. Команды `install` для INI и nginx предназначены для первичной установки. На работающем сервере отредактируйте действующие файлы.
+Команды установки выполняются от root из корня репозитория на `config.xx.local`. Команды `install` для INI и nginx предназначены для первичной установки. На работающем сервере отредактируйте действующие файлы.
 
 ```bash
 getent group kubeconfig-kerberos-web >/dev/null || groupadd --system kubeconfig-kerberos-web
 id kubeconfig >/dev/null 2>&1 || useradd --system --gid kubeconfig-kerberos-web --no-create-home --shell /sbin/nologin kubeconfig
-usermod -aG kubeconfig-kerberos-web nginx
 
 install -d -m 0755 /opt/kubeconfig-kerberos /etc/kubeconfig-kerberos
 install -d -o kubeconfig -g kubeconfig-kerberos-web -m 0700 /opt/kubeconfig-kerberos/state
@@ -107,7 +106,7 @@ code_seconds = 60
 ivanov@XX.LOCAL = ivanov
 ```
 
-Python запускается от локального пользователя `kubeconfig`. Файл SQLite создаётся в `state/` рядом с развёрнутым кодом. Владелец каталога — `kubeconfig`, режим — `0700`. Директива `ReadWritePaths=` открывает запись в этот каталог при `ProtectSystem=strict`. Исходники и виртуальное окружение оставьте во владении root. Сокет nginx создаёт systemd в `/run/kubeconfig-kerberos/`. [Права записи в systemd](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html#ReadWritePaths=)
+Python запускается от локального пользователя `kubeconfig`. Файл SQLite создаётся в `state/` рядом с развёрнутым кодом. Владелец каталога — `kubeconfig`, режим — `0700`. Директива `ReadWritePaths=` открывает запись в этот каталог при `ProtectSystem=strict`. Исходники и виртуальное окружение оставьте во владении root. [Права записи в systemd](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html#ReadWritePaths=)
 
 Если сервис уже работает с базой в `/run`, создайте `state/` командой из инструкции, измените `database` в установленном INI и обновите unit. Затем выполните `systemctl daemon-reload` и `systemctl restart kubeconfig-kerberos`. Незавершённые запросы из старой базы истекут. Откройте новую форму после переключения.
 
@@ -115,7 +114,7 @@ Python запускается от локального пользователя
 
 ### HTTPS от nginx до Python
 
-Установите сертификат сайта `config.xx.local` по путям `ssl_certificate` и `ssl_certificate_key` из шаблона nginx. Для соединения с Python выпустите отдельный серверный сертификат у внутреннего CA. В SAN сертификата укажите `DNS:kubeconfig-backend.config.xx.local`, как в директиве `proxy_ssl_name`. Это имя используется при проверке сертификата. nginx подключается через Unix-сокет, поэтому DNS-запись для этого имени не требуется. [Проверка HTTPS-сервера в nginx](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_ssl_verify)
+Установите сертификат сайта `config.xx.local` по путям `ssl_certificate` и `ssl_certificate_key` из шаблона nginx. Для соединения с Python выпустите отдельный серверный сертификат у внутреннего CA. В SAN сертификата укажите `DNS:kubeconfig-backend.config.xx.local`, как в директиве `proxy_ssl_name`. Это имя используется при проверке сертификата. nginx подключается по TCP на `127.0.0.1:8444`, поэтому DNS-запись для этого имени не требуется. [Проверка HTTPS-сервера в nginx](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_ssl_verify)
 
 Для запроса сертификата создайте ключ и CSR в закрытом каталоге администратора вне репозитория. Передайте CA только `backend.csr`. Убедитесь, что выданный сертификат содержит запрошенный SAN и подходит для TLS-аутентификации сервера.
 
@@ -136,9 +135,9 @@ install -o kubeconfig -m 0400 backend.key /etc/kubeconfig-kerberos/backend.key
 install -m 0644 backend-ca.pem /etc/nginx/tls/kubeconfig-kerberos-backend-ca.pem
 ```
 
-Gunicorn читает сертификат и ключ из параметров `--certfile` и `--keyfile` в unit. nginx проверяет доверие к CA и имя сертификата для `/` и `/token`. Права доступа к Unix-сокету определяют, кто может подключиться к Gunicorn. [Параметры TLS Gunicorn](https://docs.gunicorn.org/en/23.0.0/settings.html#certfile)
+Gunicorn читает сертификат и ключ из параметров `--certfile` и `--keyfile` в unit. nginx проверяет доверие к CA и имя сертификата для `/` и `/token`. При смене порта измените `--bind` в unit и адрес upstream в nginx. [Параметры TLS Gunicorn](https://docs.gunicorn.org/en/23.0.0/settings.html#certfile)
 
-При обновлении действующей установки сначала разместите сертификаты и обновите unit и конфигурацию nginx. Затем примените обе конфигурации в одном окне обслуживания, поскольку после включения TLS Gunicorn ожидает HTTPS на прежнем сокете.
+При обновлении действующей установки сначала разместите сертификаты и обновите unit и конфигурацию nginx. Затем примените обе конфигурации в одном окне обслуживания, поскольку оба компонента переходят на TCP.
 
 ```bash
 nginx -t
@@ -148,19 +147,19 @@ systemctl restart kubeconfig-kerberos
 systemctl restart nginx
 ```
 
-Проверить HTTPS к Gunicorn напрямую можно на `config.xx.local` от root или пользователя с доступом к сокету. Команда проверяет сертификат и запрашивает страницу формы.
+Проверить HTTPS к Gunicorn напрямую можно на `config.xx.local`. Команда проверяет сертификат и запрашивает страницу формы.
 
 ```bash
-curl --fail --noproxy '*' --unix-socket /run/kubeconfig-kerberos/backend.sock \
+curl --fail --noproxy '*' --resolve kubeconfig-backend.config.xx.local:8444:127.0.0.1 \
   --cacert /etc/nginx/tls/kubeconfig-kerberos-backend-ca.pem \
-  https://kubeconfig-backend.config.xx.local/
+  https://kubeconfig-backend.config.xx.local:8444/
 ```
 
 После изменения INI, замены keytab или сертификата Gunicorn выполните `systemctl restart kubeconfig-kerberos`. При замене keytab проверьте вход со свежим Kerberos-билетом. Если изменился доверенный CA для Gunicorn, проверьте nginx командой `nginx -t` и перечитайте его конфигурацию.
 
 ## Как Python использует tuz и проверяет код
 
-1. **На `POST /token` Python проверяет билет.** Windows получает от `dc1.xx.local` билет для `HTTP/config.xx.local`. AD шифрует сервисную часть билета ключом учётной записи `tuz`, которой принадлежит этот SPN. nginx передаёт заголовок `Authorization: Negotiate ...` по HTTPS через Unix-сокет. Python вызывает MIT GSSAPI с keytab и получает из проверенного контекста имя клиента `ivanov@XX.LOCAL`. Проверка выполняется по сервисному ключу на `config.xx.local`, без входа под `tuz` на контроллере домена. [HTTP Negotiate](https://datatracker.ietf.org/doc/html/rfc4559)
+1. **На `POST /token` Python проверяет билет.** Windows получает от `dc1.xx.local` билет для `HTTP/config.xx.local`. AD шифрует сервисную часть билета ключом учётной записи `tuz`, которой принадлежит этот SPN. nginx передаёт заголовок `Authorization: Negotiate ...` по HTTPS по TCP на `127.0.0.1:8444`. Python вызывает MIT GSSAPI с keytab и получает из проверенного контекста имя клиента `ivanov@XX.LOCAL`. Проверка выполняется по сервисному ключу на `config.xx.local`, без входа под `tuz` на контроллере домена. [HTTP Negotiate](https://datatracker.ietf.org/doc/html/rfc4559)
 2. **На том же запросе Python создаёт код для браузера.** Он сохраняет в SQLite хеш случайного кода, срок его действия и подтверждённое имя `ivanov`, сопоставленное с principal из билета. Терминал получает код в открытом виде по HTTPS.
 3. **На `POST /` Python проверяет код.** Он сверяет источник запроса `Origin`, cookie исходной формы, хеш кода и срок действия. Успешная проверка атомарно погашает запрос. Для этой проверки используется запись SQLite. Ключ `tuz` уже выполнил свою роль при проверке билета. Затем Python подписывает клиентский сертификат ключом **CA Kubernetes** и возвращает kubeconfig.
 
@@ -172,7 +171,7 @@ curl --fail --noproxy '*' --unix-socket /run/kubeconfig-kerberos/backend.sock \
 | `curl.exe` завершился с HTTP 401 | Первоначальный ответ `401 Negotiate` — штатная часть обмена, которую curl обрабатывает автоматически. Если команда завершилась ошибкой, проверьте SSPI/SPNEGO, билет для `HTTP/config.xx.local`, principal и версию ключа в keytab, а также журнал сервиса на `config.xx.local`. |
 | Endpoint `/token` вернул 403 | Запускайте команду в терминале. Проверьте realm `XX.LOCAL` и допустимость имени для сертификата. |
 | Endpoint `/token` вернул 409 или форма отвергла код | Откройте новую форму, выполните её команду и вставьте код в ту же вкладку до истечения срока. Старая форма или использованный код сертификат не выдадут. |
-| nginx возвращает 502 | Проверьте запуск Gunicorn, права на сокет, наличие файлов TLS и журнал nginx. Для ошибок проверки сертификата сверяйте SAN с `proxy_ssl_name` и цепочку с `proxy_ssl_trusted_certificate`. |
+| nginx возвращает 502 | Проверьте запуск Gunicorn, порт TCP 8444, наличие файлов TLS и журнал nginx. Для ошибок проверки сертификата сверяйте SAN с `proxy_ssl_name` и цепочку с `proxy_ssl_trusted_certificate`. |
 | Сервис не запускается или возвращает 503 | Выполните `journalctl -u kubeconfig-kerberos` на `config.xx.local`. Проверьте доступ пользователя `kubeconfig` к keytab, SQLite и ключу CA. |
 
 После установки проверьте повторное использование кода и ввод кода в другом профиле браузера. Оба запроса должны быть отклонены. Включайте в журналы только сведения, нужные для диагностики, без `Authorization`, cookie и тел запросов.

@@ -22,7 +22,7 @@ from issuer_common import valid_username
 
 
 LOG = logging.getLogger(__name__)
-VERSION = "v1.0.0"
+VERSION = "v1.1.0"
 page = partial(render_page, version=VERSION)
 COOKIE_NAME = "__Host-kubeconfig-request"
 TOKEN_ALPHABET = re.compile(r"[A-Za-z0-9_-]+")

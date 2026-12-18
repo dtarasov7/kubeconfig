@@ -14,7 +14,7 @@ end box
 
 Ivanov -> Browser: Открывает https://config.xx.local/
 Browser -> Nginx: GET /
-Nginx -> Python: HTTPS GET / через Unix-сокет
+Nginx -> Python: HTTPS GET / по TCP 127.0.0.1:8444
 Python -> DB: Создаёт запрос и привязку к cookie
 Python --> Browser: Через nginx возвращает cookie и команду curl.exe
 

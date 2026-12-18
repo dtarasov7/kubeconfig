@@ -5,7 +5,10 @@ import json
 import logging
 import os
 import secrets
+import ssl
 import subprocess
+from socketserver import TCPServer
+from wsgiref.simple_server import WSGIRequestHandler, WSGIServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
@@ -199,3 +202,56 @@ def page(start_response, status, content, extra_headers=(), *, version):
         *extra_headers,
     ])
     return [data]
+
+
+class PrivateHandler(WSGIRequestHandler):
+    """Обработчик без записи кода OIDC из URL в журнал."""
+
+    def log_request(self, code="-", size="-"):
+        """Записать только статус ответа code и размер size (int или str)."""
+        logging.getLogger(__name__).debug("HTTP %s bytes=%s", code, size)
+
+
+class TCPHTTPS(WSGIServer):
+    """HTTPS-сервер для запросов nginx по TCP IPv4."""
+
+    def server_bind(self):
+        """Привязать TCP-адрес и настроить окружение WSGI."""
+        TCPServer.server_bind(self)
+        self.server_name = "localhost"
+        self.server_port = self.server_address[1]
+        self.setup_environ()
+        self.base_environ["HTTPS"] = "on"
+
+    def get_request(self):
+        """Принять соединение и выполнить TLS-рукопожатие с тайм-аутом."""
+        connection, address = super().get_request()
+        try:
+            connection.settimeout(5)
+            return self.tls.wrap_socket(connection, server_side=True), address
+        except OSError:
+            connection.close()
+            raise
+
+
+def serve_https(settings, application):
+    """Запустить последовательный сервер HTTPS по TCP.
+
+    Параметры
+        settings (SectionProxy) — секция backend с адресом и файлами TLS.
+        application (Callable) — приложение WSGI.
+    Возвращает
+        None после остановки. При ошибках конфигурации возникает ValueError,
+        при сбое TLS или привязки порта — OSError.
+    """
+    host = settings["host"]
+    port = settings.getint("port")
+    if not host or not 1 <= port <= 65535:
+        raise ValueError("[backend] expected host and port between 1 and 65535")
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.minimum_version = ssl.TLSVersion.TLSv1_2
+    tls.load_cert_chain(settings["certificate"], settings["key"])
+    with TCPHTTPS((host, port), PrivateHandler) as server:
+        server.tls = tls
+        server.set_app(application)
+        server.serve_forever()

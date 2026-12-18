@@ -1,6 +1,6 @@
 # Выдача kubeconfig с паролем AD
 
-Версия `v1.0.0` отображается внизу веб-страницы и записывается в журнал при запуске. [История версий](CHANGELOG.md)
+Версия `v1.1.0` отображается внизу веб-страницы и записывается в журнал при запуске. [История версий](CHANGELOG.md)
 
 Пользователь открывает форму по HTTPS и вводит `sAMAccountName` и пароль Active Directory. Backend ищет единственную учётную запись в заданной ветке AD по LDAPS и проверяет пароль через LDAP bind с найденным DN. После успешного входа OpenSSL создаёт новый ключ RSA и CSR, подписывает клиентский сертификат и выводит в браузере готовый kubeconfig в формате JSON. Файл содержит адрес API, цепочку доверия для API, клиентский сертификат и закрытый ключ пользователя.
 
@@ -8,7 +8,7 @@
 
 ## Настройка
 
-На сервере нужны Python 3.8 с `venv`, OpenSSL 1.1.1 или новее, nginx с HTTPS и systemd. В [requirements.txt](requirements.txt) указаны `ldap3` для AD и Gunicorn для WSGI. [app.py](app.py) обрабатывает форму и вход, а [issuer_common.py](../issuer_common.py) содержит общую логику выпуска kubeconfig.
+На сервере нужны Python 3.8 с pip, OpenSSL 1.1.1 или новее, nginx с HTTPS и systemd. Ранее `venv/bin/gunicorn` запускал WSGI-сервер из виртуального окружения. Теперь systemd запускает [app.py](app.py) напрямую через Python 3.8. Локальный сервер использует стандартную библиотеку Python и обслуживает по одному запросу за раз. Зависимость `ldap3` устанавливается в каталог `vendor/`. [issuer_common.py](../issuer_common.py) содержит общую логику выпуска kubeconfig.
 
 Заполните `issuer.ini.example` и сохраните его на сервере как `/etc/kubeconfig-issuer/issuer.ini`.
 
@@ -29,19 +29,26 @@
 ```bash
 getent group kubeconfig-web >/dev/null || groupadd --system kubeconfig-web
 id kubeconfig >/dev/null 2>&1 || useradd --system --gid kubeconfig-web --no-create-home --shell /sbin/nologin kubeconfig
-usermod -aG kubeconfig-web nginx
 
 install -d -m 0755 /opt/kubeconfig-issuer /etc/kubeconfig-issuer
 install -m 0644 userpass/app.py userpass/requirements.txt issuer_common.py /opt/kubeconfig-issuer/
-python3.8 -m venv /opt/kubeconfig-issuer/venv
-/opt/kubeconfig-issuer/venv/bin/python -m pip install -r /opt/kubeconfig-issuer/requirements.txt
+python3.8 -m pip install --target /opt/kubeconfig-issuer/vendor -r /opt/kubeconfig-issuer/requirements.txt
 
 install -o kubeconfig -m 0400 userpass/issuer.ini.example /etc/kubeconfig-issuer/issuer.ini
 install -m 0644 userpass/kubeconfig-issuer.service /etc/systemd/system/
 install -m 0644 userpass/nginx.conf.example /etc/nginx/conf.d/kubeconfig-issuer.conf
 ```
 
-Заполните установленный `issuer.ini` от `root`. Скопируйте сертификаты CA в указанные пути. Для `client_ca_key` установите владельца `kubeconfig` и режим `0400`. Группа `kubeconfig-web` даёт nginx доступ к Unix-сокету. Права чтения INI и ключа CA нужны только backend и администратору сервера. При включённом SELinux политика должна разрешать nginx подключаться к этому сокету.
+Заполните установленный `issuer.ini` от `root`. Скопируйте сертификаты CA в указанные пути. Для `client_ca_key` установите владельца `kubeconfig` и режим `0400`. Права чтения INI и ключа CA нужны только backend и администратору сервера. При включённом SELinux политика должна разрешать nginx подключаться к TCP-порту backend.
+
+Для HTTPS между nginx и Python выпустите отдельный серверный сертификат у внутреннего CA с SAN `DNS:kubeconfig-backend.example.com` или измените `proxy_ssl_name` в nginx под фактический SAN. DNS-запись для этого имени не нужна. Оно используется для проверки сертификата при подключении по TCP к `127.0.0.1:8443`.
+
+```bash
+mkdir -p /etc/nginx/tls
+install -m 0644 backend.fullchain.pem /etc/kubeconfig-issuer/backend.fullchain.pem
+install -o kubeconfig -m 0400 backend.key /etc/kubeconfig-issuer/backend.key
+install -m 0644 backend-ca.pem /etc/nginx/tls/kubeconfig-userpass-backend-ca.pem
+```
 
 В конфигурации nginx замените `server_name` и пути к сертификату HTTPS и его ключу. Шаблон ограничивает частоту POST-запросов по IP. Если перед nginx стоит балансировщик, настройте определение IP клиента через доверенные адреса прокси или скорректируйте лимит под общие IP. Доступ к сервису подписи ограничьте внутренней сетью или VPN. Доступ к ключу CA позволяет выпускать сертификаты с произвольной идентичностью в кластере. Уже выпущенный сертификат действует до истечения срока даже после блокировки учётной записи AD.
 
@@ -54,7 +61,7 @@ systemctl restart nginx
 
 После изменения `issuer.ini` выполните `systemctl restart kubeconfig-issuer`.
 
-Для обновления уже установленного сервиса скопируйте `userpass/app.py` и `issuer_common.py` в `/opt/kubeconfig-issuer/` и перезапустите `kubeconfig-issuer`. Проверьте строку `Kubeconfig issuer (userpass) v1.0.0 started` в `journalctl -u kubeconfig-issuer`.
+Для обновления установленного сервиса добавьте секцию `[backend]` из шаблона в действующий INI, установите TLS-файлы, код и зависимости, обновите unit и конфигурацию nginx. Затем выполните `nginx -t`, `systemctl daemon-reload` и `systemctl restart kubeconfig-issuer nginx`. Проверьте строку `Kubeconfig issuer (userpass) v1.1.0 started` в `journalctl -u kubeconfig-issuer`.
 
 ## Проверка после установки
 
@@ -67,3 +74,5 @@ kubectl --kubeconfig=./kubeconfig auth can-i get pods -n default
 ```
 
 Ответ `no` означает, что запрошенное действие запрещено правилами авторизации. Для проверки конкретного разрешения используйте операцию и namespace, на которые у пользователя есть назначенные права. [Формат kubeconfig](https://kubernetes.io/docs/reference/config-api/kubeconfig.v1/)
+
+Python слушает HTTPS на `127.0.0.1:8443`. Параметры `[backend] host` и `port` в INI должны совпадать с адресом upstream в nginx. При обновлении замените прежний параметр `socket` на `host = 127.0.0.1` и `port = 8443`, обновите unit и выполните `systemctl daemon-reload`. Если nginx и Python размещены на разных серверах, укажите внутренний IPv4-адрес Python в обоих файлах и разрешите доступ к порту только серверу nginx.

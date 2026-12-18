@@ -1,36 +1,42 @@
 @startuml
-title Получение kubeconfig через корпоративный SSO
-actor Пользователь as User
-participant Браузер as Browser
-box "config-sso.xx.local"
-participant nginx as Nginx
-participant "OAuth2 Proxy" as Proxy
-participant "Python / Gunicorn" as Python
-end box
-participant "Корпоративный OIDC Provider" as IdP
-
-User -> Browser: Открывает форму
-Browser -> Nginx: GET /
-Nginx -> Proxy: Внутренний GET /oauth2/auth
-Proxy --> Nginx: 401 без сессии
-Nginx --> Browser: 302 /oauth2/start
-Browser -> Nginx: GET /oauth2/start
-Nginx -> Proxy: Начать OIDC-вход
-Proxy --> Browser: Через nginx перенаправляет на IdP
-Browser -> IdP: Вход или существующая SSO-сессия
-IdP --> Browser: Перенаправляет на /oauth2/callback с кодом
-Browser -> Nginx: GET /oauth2/callback
-Nginx -> Proxy: OIDC callback
-Proxy -> IdP: Обменивает код на токены
-IdP --> Proxy: ID-токен
-Proxy -> Proxy: Проверяет подпись, issuer, audience и nonce
-Proxy --> Browser: Через nginx устанавливает cookie и возвращает к форме
-loop Открытие формы и нажатие «Создать kubeconfig»
-Browser -> Nginx: GET / или POST / с cookie
-Nginx -> Proxy: Внутренний GET /oauth2/auth с cookie
-Proxy --> Nginx: Подтверждённый OIDC sub
-Nginx -> Python: HTTPS через Unix-сокет с подтверждённым sub
-Python -> Python: Сопоставляет sub с именем Kubernetes\nДля POST проверяет Origin и выпускает сертификат
-Python --> Browser: Через nginx возвращает форму или kubeconfig
-end
+title Получение kubeconfig через OpenID Connect
+actor "Пользователь" as User
+participant "Браузер" as Browser
+participant nginx
+participant "Python" as App
+participant "Корпоративный SSO" as IdP
+participant OpenSSL
+App -> IdP: HTTPS GET Discovery при запуске
+IdP --> App: issuer и адреса OIDC
+User -> Browser: Открыть сайт
+Browser -> nginx: HTTPS GET /
+nginx -> App: HTTPS GET / по TCP 127.0.0.1:8445
+App -> App: Сохранить state, nonce и verifier
+App --> nginx: 302 и cookie попытки
+nginx --> Browser: 302 и cookie попытки
+Browser -> IdP: Вход с state, nonce, PKCE S256
+User -> IdP: Вход и MFA при необходимости
+IdP --> Browser: Перенаправление с кодом и state
+Browser -> nginx: GET /callback с cookie
+nginx -> App: HTTPS GET /callback с кодом, state и cookie
+App -> App: Проверить state и погасить попытку
+App -> IdP: HTTPS POST кода и verifier с аутентификацией клиента
+IdP --> App: ID-токен
+App -> IdP: HTTPS GET JWKS
+IdP --> App: Открытые ключи
+App -> App: Проверить подпись, claims, nonce и привязку sub
+App --> nginx: 303 на / и новая cookie сессии
+nginx --> Browser: 303 на / и новая cookie сессии
+Browser -> nginx: GET /
+nginx -> App: HTTPS GET / с cookie
+App --> nginx: Форма с именем Kubernetes
+nginx --> Browser: Форма
+User -> Browser: Создать kubeconfig
+Browser -> nginx: POST /
+nginx -> App: HTTPS POST / с cookie и Origin
+App -> App: Проверить сессию и Origin
+App -> OpenSSL: Выпустить сертификат для подтверждённого имени
+OpenSSL --> App: Сертификат и ключ
+App --> nginx: Страница с kubeconfig
+nginx --> Browser: Страница с kubeconfig
 @enduml

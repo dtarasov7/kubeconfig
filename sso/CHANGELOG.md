@@ -1,5 +1,9 @@
 # История изменений входа через SSO
 
+## v1.1.0 — 2026-12-18
+
+- Вход через OIDC перенесён в Python. Убраны OAuth2 Proxy и Gunicorn. nginx передаёт запросы по HTTPS (HTTP/1.1, TCP 127.0.0.1:8445).
+
 ## v1.0.0 — 2026-12-18
 
 - Вход через существующий OpenID Connect Provider с помощью OAuth2 Proxy.
