@@ -34,11 +34,12 @@ def load_config(*, preserve_key_case=False):
 
     for section, option in (("web", "origin"), ("kubernetes", "server")):
         url = urlsplit(config[section][option])
-        if (url.scheme != "https" or not url.hostname or "@" in url.netloc
+        schemes = ("http", "https") if section == "web" else ("https",)
+        if (url.scheme not in schemes or not url.hostname or "@" in url.netloc
                 or url.path or url.query or url.fragment or url.port == 0):
-            raise ValueError(f"[{section}] {option}: expected https://host[:port]")
-        if config[section][option] != f"https://{url.netloc}":
-            raise ValueError(f"[{section}] {option}: expected an HTTPS origin")
+            raise ValueError(f"[{section}] {option}: expected an origin with scheme in {schemes}")
+        if config[section][option] != f"{url.scheme}://{url.netloc}":
+            raise ValueError(f"[{section}] {option}: expected a canonical origin")
 
     cluster = config["kubernetes"]
     if not 1 <= cluster.getint("certificate_days") <= 30:
@@ -212,8 +213,8 @@ class PrivateHandler(WSGIRequestHandler):
         logging.getLogger(__name__).debug("HTTP %s bytes=%s", code, size)
 
 
-class TCPHTTPS(WSGIServer):
-    """HTTPS-сервер для запросов nginx по TCP IPv4."""
+class TCPWSGIServer(WSGIServer):
+    """Сервер HTTP или HTTPS для запросов nginx по TCP IPv4."""
 
     def server_bind(self):
         """Привязать TCP-адрес и настроить окружение WSGI."""
@@ -221,21 +222,22 @@ class TCPHTTPS(WSGIServer):
         self.server_name = "localhost"
         self.server_port = self.server_address[1]
         self.setup_environ()
-        self.base_environ["HTTPS"] = "on"
 
     def get_request(self):
-        """Принять соединение и выполнить TLS-рукопожатие с тайм-аутом."""
+        """Принять соединение с тайм-аутом и применить TLS, если он включён."""
         connection, address = super().get_request()
         try:
             connection.settimeout(5)
-            return self.tls.wrap_socket(connection, server_side=True), address
+            if self.tls is not None:
+                connection = self.tls.wrap_socket(connection, server_side=True)
+            return connection, address
         except OSError:
             connection.close()
             raise
 
 
-def serve_https(settings, application):
-    """Запустить последовательный сервер HTTPS по TCP.
+def serve_backend(settings, application):
+    """Запустить последовательный сервер HTTP или HTTPS по TCP.
 
     Параметры
         settings (SectionProxy) — секция backend с адресом и файлами TLS.
@@ -248,10 +250,14 @@ def serve_https(settings, application):
     port = settings.getint("port")
     if not host or not 1 <= port <= 65535:
         raise ValueError("[backend] expected host and port between 1 and 65535")
-    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    tls.minimum_version = ssl.TLSVersion.TLSv1_2
-    tls.load_cert_chain(settings["certificate"], settings["key"])
-    with TCPHTTPS((host, port), PrivateHandler) as server:
+    tls = None
+    if settings.getboolean("tls", fallback=True):
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.minimum_version = ssl.TLSVersion.TLSv1_2
+        tls.load_cert_chain(settings["certificate"], settings["key"])
+    with TCPWSGIServer((host, port), PrivateHandler) as server:
         server.tls = tls
+        if tls is not None:
+            server.base_environ["HTTPS"] = "on"
         server.set_app(application)
         server.serve_forever()
