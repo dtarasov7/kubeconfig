@@ -22,7 +22,7 @@ from issuer_common import valid_username
 
 
 LOG = logging.getLogger(__name__)
-VERSION = "v1.3.0"
+VERSION = "v1.4.0"
 page = partial(render_page, version=VERSION)
 COOKIE_NAME = "kubeconfig-request"
 TOKEN_ALPHABET = re.compile(r"[A-Za-z0-9_-]+")
@@ -265,7 +265,7 @@ def create_app():
         raise ValueError("Expected 10 <= code_seconds <= request_seconds <= 900")
     mappings = dict(config["principals"]) if "principals" in config else {}
     if (any(not principal_in_realm(principal, realm) or not valid_username(user) or "@" in user
-            for principal, user in mappings.items()) or len(set(mappings.values())) != len(mappings)):
+            for principal, user in mappings.items()) or len({user.upper() for user in mappings.values()}) != len(mappings)):
         raise ValueError("[principals] expected distinct local usernames mapped from the configured realm")
 
     keytab = Path(kerberos["keytab"])
@@ -304,7 +304,7 @@ def create_app():
                 if principal is None:
                     return text_response(start_response, HTTPStatus.UNAUTHORIZED,
                                          "Kerberos authentication required.", auth_headers)
-                username = mappings.get(principal, principal)
+                username = mappings.get(principal, principal).upper()
                 if not principal_in_realm(principal, realm) or not valid_username(username):
                     return text_response(start_response, HTTPStatus.FORBIDDEN,
                                          "Kerberos identity not permitted.", auth_headers)

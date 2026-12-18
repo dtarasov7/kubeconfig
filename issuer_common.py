@@ -42,8 +42,6 @@ def load_config(*, preserve_key_case=False):
             raise ValueError(f"[{section}] {option}: expected a canonical origin")
 
     cluster = config["kubernetes"]
-    if not 1 <= cluster.getint("certificate_days") <= 30:
-        raise ValueError("[kubernetes] certificate_days must be between 1 and 30")
     if not cluster["name"]:
         raise ValueError("[kubernetes] name is required")
 
@@ -106,14 +104,15 @@ def issue_kubeconfig(cluster, username):
         cluster (SectionProxy) — адрес API, параметры CA, срок и путь к OpenSSL.
         username (str) — подтверждённое имя для поля CN.
     Возвращает
-        str с kubeconfig в формате JSON и встроенными сертификатами и ключом.
+        str с kubeconfig в формате YAML и встроенными сертификатами и ключом.
     Исключения
         ValueError при недопустимом имени, OSError при сбое работы с файлами
         или запуске OpenSSL, subprocess.SubprocessError при сбое или тайм-ауте OpenSSL.
     """
+    username = username.upper()
     if not valid_username(username):
         raise ValueError("Invalid certificate subject")
-    days = cluster.getint("certificate_days")
+    days = cluster.getint("certificate_days", fallback=365)
     cluster_name = cluster["name"]
 
     def openssl(*args):
@@ -139,8 +138,6 @@ def issue_kubeconfig(cluster, username):
                         "keyUsage = critical,digitalSignature\n"
                         "extendedKeyUsage = clientAuth\n", encoding="ascii")
         key, csr, cert = (work / name for name in ("client.key", "client.csr", "client.crt"))
-        openssl("x509", "-in", cluster["client_ca_cert"], "-noout", "-checkend",
-                str(days * 86400))
         openssl("req", "-new", "-newkey", "rsa:2048", "-nodes", "-utf8", "-sha256",
                 "-config", spec, "-subj", f"/CN={username}", "-keyout", key, "-out", csr)
         # Случайный положительный номер позволяет обойтись без общего файла номеров.
@@ -164,18 +161,34 @@ def issue_kubeconfig(cluster, username):
             """
             return base64.b64encode(Path(path).read_bytes()).decode("ascii")
 
-        return json.dumps({
-            "apiVersion": "v1",
-            "kind": "Config",
-            "clusters": [{"name": cluster_name, "cluster": {
-                "server": cluster["server"], "certificate-authority-data": encoded(cluster["api_ca_cert"]),
-            }}],
-            "users": [{"name": username, "user": {
-                "client-certificate-data": encoded(cert), "client-key-data": encoded(key),
-            }}],
-            "contexts": [{"name": cluster_name, "context": {"cluster": cluster_name, "user": username}}],
-            "current-context": cluster_name,
-        }, ensure_ascii=False, indent=2)
+        # Кавычки JSON совместимы со строковыми скалярами YAML и сохраняют тип значения.
+        user = json.dumps(username, ensure_ascii=False)
+        name = json.dumps(cluster_name, ensure_ascii=False)
+        server = json.dumps(cluster["server"], ensure_ascii=False)
+        ca_data = encoded(cluster["api_ca_cert"])
+        cert_data = encoded(cert)
+        key_data = encoded(key)
+        return (
+            "apiVersion: v1\n"
+            "clusters:\n"
+            "- cluster:\n"
+            f'    certificate-authority-data: "{ca_data}"\n'
+            f"    server: {server}\n"
+            f"  name: {name}\n"
+            "contexts:\n"
+            "- context:\n"
+            f"    cluster: {name}\n"
+            f"    user: {user}\n"
+            f"  name: {user}\n"
+            f"current-context: {user}\n"
+            "kind: Config\n"
+            "preferences: {}\n"
+            "users:\n"
+            f"- name: {user}\n"
+            "  user:\n"
+            f'    client-certificate-data: "{cert_data}"\n'
+            f'    client-key-data: "{key_data}"\n'
+        )
 
 
 def page(start_response, status, content, extra_headers=(), *, version):

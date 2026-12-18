@@ -23,7 +23,7 @@ from issuer_common import issue_kubeconfig, load_config, log_startup, page, serv
 
 
 LOG = logging.getLogger(__name__)
-VERSION = "v1.3.0"
+VERSION = "v1.4.0"
 render_page = partial(page, version=VERSION)
 SUBJECT = re.compile(r"[\x21-\x7e]{1,255}")
 COOKIE = "kubeconfig-sso"
@@ -194,8 +194,8 @@ def create_app(config):
     sessions = Sessions(config["sso"], secure=origin.startswith("https://"))
     provider = Provider(config["sso"], origin)
     accounts = config["subjects"]
-    names = {subject: username for username, subject in accounts.items()}
-    if not names or len(names) != len(accounts) or any(
+    names = {subject: username.upper() for username, subject in accounts.items()}
+    if not names or len(names) != len(accounts) or len(set(names.values())) != len(names) or any(
         not valid_username(username) or not SUBJECT.fullmatch(subject) or "," in subject
         for subject, username in names.items()
     ):
@@ -251,7 +251,7 @@ def create_app(config):
                                '<button type="submit">Создать kubeconfig</button></form>')
         try:
             kubeconfig = issue_kubeconfig(config["kubernetes"], username)
-        except (OSError, subprocess.SubprocessError) as exc:
+        except (ValueError, OSError, subprocess.SubprocessError) as exc:
             LOG.error("Certificate issuance failed (%s)", type(exc).__name__)
             return render_page(start_response, HTTPStatus.SERVICE_UNAVAILABLE,
                                '<p>Выпуск сертификата недоступен. <a href="/">Вернуться к форме</a>.</p>')

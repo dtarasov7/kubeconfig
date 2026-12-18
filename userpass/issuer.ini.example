@@ -28,5 +28,5 @@ client_ca_cert = /etc/kubeconfig-issuer/client-ca.crt
 client_ca_key = /etc/kubeconfig-issuer/client-ca.key
 # Trust bundle for the HTTPS certificate presented by the API endpoint.
 api_ca_cert = /etc/kubeconfig-issuer/api-ca.crt
-certificate_days = 1
+certificate_days = 365
 openssl = /usr/bin/openssl

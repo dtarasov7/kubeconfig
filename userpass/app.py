@@ -11,7 +11,7 @@ from issuer_common import valid_username, validate_file, serve_backend
 
 
 MAX_FORM_BYTES = 8192
-VERSION = "v1.3.0"
+VERSION = "v1.4.0"
 LOG = logging.getLogger(__name__)
 page = partial(render_page, version=VERSION)
 FORM = """
@@ -259,7 +259,7 @@ def create_app(config=None):
 
         try:
             kubeconfig = issue_kubeconfig(config["kubernetes"], username)
-        except (OSError, subprocess.SubprocessError) as exc:
+        except (ValueError, OSError, subprocess.SubprocessError) as exc:
             LOG.error("Certificate issuance failed (%s)", type(exc).__name__)
             return page(start_response, HTTPStatus.SERVICE_UNAVAILABLE, "<p>Выпуск сертификата недоступен.</p>" + FORM)
 
