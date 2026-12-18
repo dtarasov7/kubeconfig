@@ -1,0 +1,22 @@
+[web]
+# Browser origin, without a trailing slash. Omit the port for HTTPS on 443.
+origin = https://kubeconfig.example.com
+
+[ad]
+host = dc01.example.com
+port = 636
+ca_cert = /etc/kubeconfig-issuer/ad-ca.pem
+base_dn = OU=Users,DC=example,DC=com
+bind_dn = CN=Kubeconfig Lookup,OU=Service Accounts,DC=example,DC=com
+bind_password = REPLACE_ME
+
+[kubernetes]
+name = production
+server = https://api.k8s.example.com:6443
+# Certificate trusted by kube-apiserver --client-ca-file and matching signing key.
+client_ca_cert = /etc/kubeconfig-issuer/client-ca.crt
+client_ca_key = /etc/kubeconfig-issuer/client-ca.key
+# Trust bundle for the HTTPS certificate presented by the API endpoint.
+api_ca_cert = /etc/kubeconfig-issuer/api-ca.crt
+certificate_days = 1
+openssl = /usr/bin/openssl

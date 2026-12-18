@@ -1,0 +1,201 @@
+import base64
+import configparser
+import html
+import json
+import logging
+import os
+import secrets
+import subprocess
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from urllib.parse import urlsplit
+
+
+def load_config(*, preserve_key_case=False):
+    """Загрузить и проверить конфигурацию из KUBECONFIG_ISSUER_CONFIG.
+
+    Параметры
+        preserve_key_case (bool) — сохранять исходный регистр ключей INI.
+    Возвращает
+        ConfigParser с настройками сервиса.
+    Исключения
+        KeyError при отсутствии переменной окружения или обязательного параметра.
+        ValueError при неверных настройках, OSError при сбое чтения файлов,
+        configparser.Error при ошибке разбора INI.
+    """
+    config = configparser.ConfigParser(interpolation=None)
+    if preserve_key_case:
+        config.optionxform = str
+    with open(os.environ["KUBECONFIG_ISSUER_CONFIG"], encoding="utf-8") as source:
+        config.read_file(source)
+
+    for section, option in (("web", "origin"), ("kubernetes", "server")):
+        url = urlsplit(config[section][option])
+        if (url.scheme != "https" or not url.hostname or "@" in url.netloc
+                or url.path or url.query or url.fragment or url.port == 0):
+            raise ValueError(f"[{section}] {option}: expected https://host[:port]")
+        if config[section][option] != f"https://{url.netloc}":
+            raise ValueError(f"[{section}] {option}: expected an HTTPS origin")
+
+    cluster = config["kubernetes"]
+    if not 1 <= cluster.getint("certificate_days") <= 30:
+        raise ValueError("[kubernetes] certificate_days must be between 1 and 30")
+    if not cluster["name"]:
+        raise ValueError("[kubernetes] name is required")
+
+    for name in ("client_ca_cert", "client_ca_key", "api_ca_cert"):
+        validate_file(cluster, name)
+    if not os.path.isabs(cluster["openssl"]) or not os.access(cluster["openssl"], os.X_OK):
+        raise ValueError("[kubernetes] openssl must be an absolute executable path")
+    return config
+
+
+def validate_file(section, name):
+    """Проверить, что настройка указывает на читаемый непустой файл.
+
+    Параметры
+        section (SectionProxy) — секция INI с путём к файлу.
+        name (str) — имя параметра.
+    Исключения
+        KeyError при отсутствии параметра, ValueError при относительном пути
+        или пустом файле, OSError при сбое чтения.
+    """
+    path = Path(section[name])
+    if not path.is_absolute():
+        raise ValueError(f"{name} must be an absolute path")
+    with path.open("rb") as source:
+        if not source.read(1):
+            raise ValueError(f"{name} is empty")
+
+
+def log_startup(mode, version):
+    """Записать в журнал версию запущенного приложения.
+
+    Параметры
+        mode (str) — имя варианта аутентификации.
+        version (str) — версия варианта.
+    """
+    logger = logging.getLogger("gunicorn.error")
+    if not logger.hasHandlers():
+        logging.basicConfig(level=logging.INFO)
+    logger.info("Kubeconfig issuer (%s) %s started", mode, version)
+
+
+def valid_username(value):
+    """Проверить, допустимо ли имя как значение CN сертификата.
+
+    Параметры
+        value (str) — имя пользователя.
+    Возвращает
+        bool — имя содержит от 1 до 64 допустимых печатных символов.
+    """
+    # Запрещённые символы sAMAccountName включают разделители полей OpenSSL -subj.
+    forbidden = r'"/\[]:;|=,+*?<>'
+    return (1 <= len(value) <= 64
+            and all(char not in forbidden and char.isprintable() for char in value))
+
+
+def issue_kubeconfig(cluster, username):
+    """Выпустить клиентский сертификат и собрать kubeconfig.
+
+    Параметры
+        cluster (SectionProxy) — адрес API, параметры CA, срок и путь к OpenSSL.
+        username (str) — подтверждённое имя для поля CN.
+    Возвращает
+        str с kubeconfig в формате JSON и встроенными сертификатами и ключом.
+    Исключения
+        ValueError при недопустимом имени, OSError при сбое работы с файлами
+        или запуске OpenSSL, subprocess.SubprocessError при сбое или тайм-ауте OpenSSL.
+    """
+    if not valid_username(username):
+        raise ValueError("Invalid certificate subject")
+    days = cluster.getint("certificate_days")
+    cluster_name = cluster["name"]
+
+    def openssl(*args):
+        """Выполнить команду OpenSSL с ограничением времени.
+
+        Параметры
+            *args (str | Path) — подкоманда и её аргументы.
+        Возвращает
+            None при успешном завершении.
+        Исключения
+            OSError при сбое запуска, subprocess.SubprocessError при сбое или тайм-ауте.
+        """
+        subprocess.run([cluster["openssl"], *args], stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                       timeout=10, check=True)
+
+    with TemporaryDirectory(prefix="kubeconfig-") as directory:
+        work = Path(directory)
+        spec = work / "openssl.cnf"
+        # Профиль разрешает клиентскую аутентификацию и запрещает подпись сертификатов.
+        spec.write_text("[req]\ndistinguished_name = dn\n[dn]\n"
+                        "[client]\nbasicConstraints = critical,CA:FALSE\n"
+                        "keyUsage = critical,digitalSignature\n"
+                        "extendedKeyUsage = clientAuth\n", encoding="ascii")
+        key, csr, cert = (work / name for name in ("client.key", "client.csr", "client.crt"))
+        openssl("x509", "-in", cluster["client_ca_cert"], "-noout", "-checkend",
+                str(days * 86400))
+        openssl("req", "-new", "-newkey", "rsa:2048", "-nodes", "-utf8", "-sha256",
+                "-config", spec, "-subj", f"/CN={username}", "-keyout", key, "-out", csr)
+        # Случайный положительный номер позволяет обойтись без общего файла номеров.
+        serial = f"0x{secrets.randbits(159) or 1:x}"
+        openssl("x509", "-req", "-in", csr, "-CA", cluster["client_ca_cert"],
+                "-CAkey", cluster["client_ca_key"], "-passin", "pass:",
+                "-set_serial", serial, "-days", str(days), "-sha256",
+                "-extfile", spec, "-extensions", "client", "-out", cert)
+        openssl("verify", "-purpose", "sslclient", "-partial_chain", "-CAfile",
+                cluster["client_ca_cert"], cert)
+
+        def encoded(path):
+            """Закодировать содержимое файла для встраивания в kubeconfig.
+
+            Параметры
+                path (str | Path) — путь к сертификату или ключу.
+            Возвращает
+                str с содержимым файла в Base64.
+            Исключения
+                OSError при сбое чтения файла.
+            """
+            return base64.b64encode(Path(path).read_bytes()).decode("ascii")
+
+        return json.dumps({
+            "apiVersion": "v1",
+            "kind": "Config",
+            "clusters": [{"name": cluster_name, "cluster": {
+                "server": cluster["server"], "certificate-authority-data": encoded(cluster["api_ca_cert"]),
+            }}],
+            "users": [{"name": username, "user": {
+                "client-certificate-data": encoded(cert), "client-key-data": encoded(key),
+            }}],
+            "contexts": [{"name": cluster_name, "context": {"cluster": cluster_name, "user": username}}],
+            "current-context": cluster_name,
+        }, ensure_ascii=False, indent=2)
+
+
+def page(start_response, status, content, extra_headers=(), *, version):
+    """Сформировать HTML-ответ WSGI с запретом кеширования.
+
+    Параметры
+        start_response (Callable) — функция WSGI для отправки статуса и заголовков.
+        status (HTTPStatus) — статус ответа.
+        content (str) — готовый HTML-фрагмент с экранированными внешними значениями.
+        extra_headers (Iterable[tuple[str, str]]) — дополнительные заголовки.
+        version (str) — версия сервиса для подписи страницы.
+    Возвращает
+        list[bytes] с HTML-страницей в UTF-8.
+    """
+    data = ("<!doctype html><html lang=\"ru\"><head><meta charset=\"utf-8\">"
+            "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+            "<title>Создание kubeconfig</title></head><body><main>"
+            f"<h1>Создание kubeconfig</h1>{content}</main>"
+            f"<footer><small>Версия {html.escape(version)}</small></footer></body></html>").encode("utf-8")
+    start_response(f"{status.value} {status.phrase}", [
+        ("Content-Type", "text/html; charset=utf-8"), ("Content-Length", str(len(data))),
+        ("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff"),
+        ("Referrer-Policy", "same-origin"),
+        ("Content-Security-Policy", "default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"),
+        *extra_headers,
+    ])
+    return [data]

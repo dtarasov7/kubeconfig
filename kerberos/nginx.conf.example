@@ -1,0 +1,61 @@
+# Include in nginx's http context.
+limit_req_zone $binary_remote_addr zone=kubeconfig_kerberos:1m rate=20r/m;
+
+upstream kubeconfig_kerberos_ui {
+    server unix:/run/kubeconfig-kerberos/backend.sock;
+}
+
+server {
+    listen 443 ssl;
+    server_name config.xx.local;
+    ssl_certificate /etc/nginx/tls/kubeconfig-kerberos.fullchain.pem;
+    ssl_certificate_key /etc/nginx/tls/kubeconfig-kerberos.key;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    large_client_header_buffers 4 32k;
+    add_header Strict-Transport-Security "max-age=31536000" always;
+
+    # Имя из SAN сертификата Gunicorn. Соединение идёт через Unix-сокет.
+    proxy_ssl_name kubeconfig-backend.config.xx.local;
+    proxy_ssl_server_name on;
+    proxy_ssl_protocols TLSv1.2 TLSv1.3;
+    proxy_ssl_trusted_certificate /etc/nginx/tls/kubeconfig-kerberos-backend-ca.pem;
+    proxy_ssl_verify on;
+    proxy_ssl_verify_depth 3;
+
+    location = / {
+        limit_req zone=kubeconfig_kerberos burst=15 nodelay;
+        limit_req_status 429;
+        client_max_body_size 1k;
+        proxy_request_buffering on;
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_next_upstream off;
+        proxy_read_timeout 65s;
+        proxy_http_version 1.0;
+        proxy_pass_request_headers off;
+        proxy_set_header Origin $http_origin;
+        proxy_set_header Content-Type $content_type;
+        proxy_set_header Cookie $http_cookie;
+        proxy_pass https://kubeconfig_kerberos_ui;
+    }
+
+    location = /token {
+        limit_req zone=kubeconfig_kerberos burst=15 nodelay;
+        limit_req_status 429;
+        client_max_body_size 1k;
+        proxy_request_buffering on;
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_next_upstream off;
+        proxy_http_version 1.0;
+        proxy_pass_request_headers off;
+        proxy_set_header Authorization $http_authorization;
+        proxy_set_header Origin $http_origin;
+        proxy_set_header Content-Type $content_type;
+        proxy_pass https://kubeconfig_kerberos_ui;
+    }
+
+    location / {
+        return 404;
+    }
+}

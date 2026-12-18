@@ -1,0 +1,2 @@
+gunicorn==23.0.0
+gssapi==1.9.0

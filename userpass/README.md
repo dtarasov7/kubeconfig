@@ -1,0 +1,69 @@
+# Выдача kubeconfig с паролем AD
+
+Версия `v1.0.0` отображается внизу веб-страницы и записывается в журнал при запуске. [История версий](CHANGELOG.md)
+
+Пользователь открывает форму по HTTPS и вводит `sAMAccountName` и пароль Active Directory. Backend ищет единственную учётную запись в заданной ветке AD по LDAPS и проверяет пароль через LDAP bind с найденным DN. После успешного входа OpenSSL создаёт новый ключ RSA и CSR, подписывает клиентский сертификат и выводит в браузере готовый kubeconfig в формате JSON. Файл содержит адрес API, цепочку доверия для API, клиентский сертификат и закрытый ключ пользователя.
+
+Имя пользователя Kubernetes берётся из `sAMAccountName` с регистром, сохранённым в AD. Например, если в AD хранится `Ivan.Petrov`, именно это имя попадёт в `CN` и должно использоваться в RBAC. Сервис не включает группы AD в сертификат и не меняет RBAC. [Аутентификация клиентским сертификатом в Kubernetes](https://kubernetes.io/docs/reference/access-authn-authz/authentication/#x509-client-certificates)
+
+## Настройка
+
+На сервере нужны Python 3.8 с `venv`, OpenSSL 1.1.1 или новее, nginx с HTTPS и systemd. В [requirements.txt](requirements.txt) указаны `ldap3` для AD и Gunicorn для WSGI. [app.py](app.py) обрабатывает форму и вход, а [issuer_common.py](../issuer_common.py) содержит общую логику выпуска kubeconfig.
+
+Заполните `issuer.ini.example` и сохраните его на сервере как `/etc/kubeconfig-issuer/issuer.ini`.
+
+| Параметры | Значение |
+| --- | --- |
+| `[web] origin` | Публичный HTTPS-адрес формы с именем хоста в нижнем регистре, без завершающего слеша. Укажите порт, если он отличается от `443`. |
+| `[ad] host`, `port`, `ca_cert` | DNS-имя контроллера из сертификата LDAPS, порт и файл PEM доверенного CA для LDAPS. |
+| `[ad] base_dn`, `bind_dn`, `bind_password` | Ветка поиска пользователей и реквизиты отдельной учётной записи AD с доступом на чтение этой ветки. Сервис подключается к одному домену. |
+| `[kubernetes] name`, `server` | Имя кластера в kubeconfig и адрес `https://хост:порт`, доступный пользователям. DNS-имя или IP должен входить в SAN сертификата API. |
+| `client_ca_cert`, `client_ca_key` | PEM-сертификат подписывающего CA и соответствующий незашифрованный ключ. API-сервер должен доверять этому CA через `--client-ca-file`. Шаблон рассчитан на прямую подпись CA, которому доверяет API-сервер. |
+| `api_ca_cert` | PEM-файл с доверенными CA для TLS-сертификата API. Если API и клиентские сертификаты используют один CA, можно указать один сертификат в обеих настройках. |
+| `certificate_days`, `openssl` | Срок действия в сутках от 1 до 30 и абсолютный путь к OpenSSL. В шаблоне срок равен одним суткам. |
+
+## Установка на сервере
+
+Команды выполняются от `root` из корня репозитория. В примере `nginx` — имя пользователя рабочих процессов nginx. На Debian и Ubuntu обычно требуется `www-data`.
+
+```bash
+getent group kubeconfig-web >/dev/null || groupadd --system kubeconfig-web
+id kubeconfig >/dev/null 2>&1 || useradd --system --gid kubeconfig-web --no-create-home --shell /sbin/nologin kubeconfig
+usermod -aG kubeconfig-web nginx
+
+install -d -m 0755 /opt/kubeconfig-issuer /etc/kubeconfig-issuer
+install -m 0644 userpass/app.py userpass/requirements.txt issuer_common.py /opt/kubeconfig-issuer/
+python3.8 -m venv /opt/kubeconfig-issuer/venv
+/opt/kubeconfig-issuer/venv/bin/python -m pip install -r /opt/kubeconfig-issuer/requirements.txt
+
+install -o kubeconfig -m 0400 userpass/issuer.ini.example /etc/kubeconfig-issuer/issuer.ini
+install -m 0644 userpass/kubeconfig-issuer.service /etc/systemd/system/
+install -m 0644 userpass/nginx.conf.example /etc/nginx/conf.d/kubeconfig-issuer.conf
+```
+
+Заполните установленный `issuer.ini` от `root`. Скопируйте сертификаты CA в указанные пути. Для `client_ca_key` установите владельца `kubeconfig` и режим `0400`. Группа `kubeconfig-web` даёт nginx доступ к Unix-сокету. Права чтения INI и ключа CA нужны только backend и администратору сервера. При включённом SELinux политика должна разрешать nginx подключаться к этому сокету.
+
+В конфигурации nginx замените `server_name` и пути к сертификату HTTPS и его ключу. Шаблон ограничивает частоту POST-запросов по IP. Если перед nginx стоит балансировщик, настройте определение IP клиента через доверенные адреса прокси или скорректируйте лимит под общие IP. Доступ к сервису подписи ограничьте внутренней сетью или VPN. Доступ к ключу CA позволяет выпускать сертификаты с произвольной идентичностью в кластере. Уже выпущенный сертификат действует до истечения срока даже после блокировки учётной записи AD.
+
+```bash
+nginx -t
+systemctl daemon-reload
+systemctl enable --now kubeconfig-issuer
+systemctl restart nginx
+```
+
+После изменения `issuer.ini` выполните `systemctl restart kubeconfig-issuer`.
+
+Для обновления уже установленного сервиса скопируйте `userpass/app.py` и `issuer_common.py` в `/opt/kubeconfig-issuer/` и перезапустите `kubeconfig-issuer`. Проверьте строку `Kubeconfig issuer (userpass) v1.0.0 started` в `journalctl -u kubeconfig-issuer`.
+
+## Проверка после установки
+
+Откройте форму по адресу из `[web] origin`. Проверьте, что неверный пароль отклоняется, а действующий пароль выдаёт kubeconfig. Скопируйте его целиком в локальный файл с правами `0600`.
+
+```bash
+chmod 600 ./kubeconfig
+kubectl --kubeconfig=./kubeconfig config view --minify
+kubectl --kubeconfig=./kubeconfig auth can-i get pods -n default
+```
+
+Ответ `no` означает, что запрошенное действие запрещено правилами авторизации. Для проверки конкретного разрешения используйте операцию и namespace, на которые у пользователя есть назначенные права. [Формат kubeconfig](https://kubernetes.io/docs/reference/config-api/kubeconfig.v1/)

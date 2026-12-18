@@ -1,0 +1,36 @@
+@startuml
+title Получение kubeconfig через корпоративный SSO
+actor Пользователь as User
+participant Браузер as Browser
+box "config-sso.xx.local"
+participant nginx as Nginx
+participant "OAuth2 Proxy" as Proxy
+participant "Python / Gunicorn" as Python
+end box
+participant "Корпоративный OIDC Provider" as IdP
+
+User -> Browser: Открывает форму
+Browser -> Nginx: GET /
+Nginx -> Proxy: Внутренний GET /oauth2/auth
+Proxy --> Nginx: 401 без сессии
+Nginx --> Browser: 302 /oauth2/start
+Browser -> Nginx: GET /oauth2/start
+Nginx -> Proxy: Начать OIDC-вход
+Proxy --> Browser: Через nginx перенаправляет на IdP
+Browser -> IdP: Вход или существующая SSO-сессия
+IdP --> Browser: Перенаправляет на /oauth2/callback с кодом
+Browser -> Nginx: GET /oauth2/callback
+Nginx -> Proxy: OIDC callback
+Proxy -> IdP: Обменивает код на токены
+IdP --> Proxy: ID-токен
+Proxy -> Proxy: Проверяет подпись, issuer, audience и nonce
+Proxy --> Browser: Через nginx устанавливает cookie и возвращает к форме
+loop Открытие формы и нажатие «Создать kubeconfig»
+Browser -> Nginx: GET / или POST / с cookie
+Nginx -> Proxy: Внутренний GET /oauth2/auth с cookie
+Proxy --> Nginx: Подтверждённый OIDC sub
+Nginx -> Python: HTTPS через Unix-сокет с подтверждённым sub
+Python -> Python: Сопоставляет sub с именем Kubernetes\nДля POST проверяет Origin и выпускает сертификат
+Python --> Browser: Через nginx возвращает форму или kubeconfig
+end
+@enduml

@@ -1,0 +1,17 @@
+@startuml
+title Подготовка Kerberos для config.xx.local
+actor "Администратор AD" as Admin
+participant "dc1.xx.local\nActive Directory" as AD
+participant "config.xx.local\nPython / GSSAPI" as Python
+
+Admin -> AD: Связывает SPN HTTP/config.xx.local\nс учётной записью tuz@xx.local
+Admin -> AD: Подготавливает сервисный ключ через ktpass
+AD --> Admin: Аккаунт tuz и актуальная версия ключа
+Admin -> Python: Устанавливает http.keytab\nс HTTP/config.xx.local@XX.LOCAL
+Python -> Python: Загружает ключ при запуске
+
+note right of Python
+Закрытый ключ сервиса хранится на config.xx.local.
+В issuer.ini указывается путь к keytab.
+end note
+@enduml

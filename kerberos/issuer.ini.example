@@ -1,0 +1,23 @@
+[web]
+origin = https://config.xx.local
+
+[kerberos]
+realm = XX.LOCAL
+keytab = /etc/kubeconfig-kerberos/http.keytab
+database = /opt/kubeconfig-kerberos/state/exchanges.sqlite3
+request_seconds = 300
+code_seconds = 60
+
+[principals]
+# Exact case as returned by Kerberos on the left, Kubernetes RBAC name on the right.
+ivanov@XX.LOCAL = ivanov
+
+[kubernetes]
+name = production
+# Replace with the actual Kubernetes API endpoint.
+server = https://api.k8s.example.com:6443
+client_ca_cert = /etc/kubeconfig-issuer/client-ca.crt
+client_ca_key = /etc/kubeconfig-issuer/client-ca.key
+api_ca_cert = /etc/kubeconfig-issuer/api-ca.crt
+certificate_days = 1
+openssl = /usr/bin/openssl

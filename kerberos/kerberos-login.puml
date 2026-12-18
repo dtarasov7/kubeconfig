@@ -1,0 +1,39 @@
+@startuml
+title Получение kubeconfig пользователем ivanov
+box "rd02.xx.local"
+actor "ivanov@xx.local" as Ivanov
+participant "Браузер" as Browser
+participant "PowerShell / curl.exe" as Curl
+end box
+participant "dc1.xx.local\nAD KDC" as AD
+box "config.xx.local"
+participant nginx as Nginx
+participant "Python / GSSAPI" as Python
+database SQLite as DB
+end box
+
+Ivanov -> Browser: Открывает https://config.xx.local/
+Browser -> Nginx: GET /
+Nginx -> Python: HTTPS GET / через Unix-сокет
+Python -> DB: Создаёт запрос и привязку к cookie
+Python --> Browser: Через nginx возвращает cookie и команду curl.exe
+
+Ivanov -> Curl: Запускает команду из формы
+Curl -> Nginx: POST /token
+Nginx -> Python: HTTPS POST /token
+Python --> Curl: Через nginx возвращает 401 Negotiate
+Curl -> AD: Через SSPI запрашивает билет HTTP/config.xx.local
+AD --> Curl: Билет для сервиса, чей SPN связан с tuz@xx.local
+Curl -> Nginx: POST /token с идентификатором запроса и билетом
+Nginx -> Python: HTTPS POST /token с Authorization: Negotiate
+Python -> Python: Проверяет билет ключом tuz из keytab\nИдентичность клиента — ivanov@XX.LOCAL
+Python -> DB: Привязывает хеш случайного кода\nк запросу и имени ivanov
+Python --> Curl: Через nginx возвращает одноразовый код
+
+Ivanov -> Browser: Вставляет код в исходную форму
+Browser -> Nginx: POST / с кодом и cookie
+Nginx -> Python: HTTPS POST / с кодом, cookie и Origin
+Python -> DB: Проверяет хеш, cookie и срок\nАтомарно погашает запрос
+Python -> Python: Выпускает клиентский сертификат CN=ivanov
+Python --> Browser: Через nginx возвращает kubeconfig
+@enduml

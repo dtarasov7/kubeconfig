@@ -1,0 +1,41 @@
+# Include this file in nginx's http context, for example via conf.d/*.conf.
+map $request_method $kubeconfig_login_key {
+    default "";
+    POST    $binary_remote_addr;
+}
+
+limit_req_zone $kubeconfig_login_key zone=kubeconfig_login:1m rate=10r/m;
+
+upstream kubeconfig_issuer {
+    server unix:/run/kubeconfig-issuer/backend.sock;
+}
+
+server {
+    listen 443 ssl;
+    server_name kubeconfig.example.com;
+    ssl_certificate /etc/nginx/tls/kubeconfig.fullchain.pem;
+    ssl_certificate_key /etc/nginx/tls/kubeconfig.key;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    add_header Strict-Transport-Security "max-age=31536000" always;
+
+    location = / {
+        limit_req zone=kubeconfig_login burst=10 nodelay;
+        limit_req_status 429;
+        client_max_body_size 8k;
+        client_body_buffer_size 8k;
+        proxy_request_buffering on;
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_next_upstream off;
+        proxy_read_timeout 65s;
+        proxy_http_version 1.0;
+        proxy_pass_request_headers off;
+        proxy_set_header Origin $http_origin;
+        proxy_set_header Content-Type $content_type;
+        proxy_pass http://kubeconfig_issuer;
+    }
+
+    location / {
+        return 404;
+    }
+}
