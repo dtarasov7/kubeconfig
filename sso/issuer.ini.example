@@ -1,6 +1,8 @@
 [web]
 # Use http:// when nginx serves the site without TLS.
 origin = https://config-sso.xx.local
+# Optional trusted HTML shown above the version footer. Indent continuation lines.
+# footer_html = <p>Поддержка<br>support@example.com</p>
 
 [subjects]
 # Replace the value with the OIDC sub of Ivanov for this client and issuer.

@@ -1,4 +1,5 @@
 import base64
+from datetime import datetime, timezone
 import configparser
 import html
 import json
@@ -109,7 +110,7 @@ def issue_kubeconfig(cluster, username):
         ValueError при недопустимом имени, OSError при сбое работы с файлами
         или запуске OpenSSL, subprocess.SubprocessError при сбое или тайм-ауте OpenSSL.
     """
-    username = username.upper()
+    username = username.lower()
     if not valid_username(username):
         raise ValueError("Invalid certificate subject")
     days = cluster.getint("certificate_days", fallback=365)
@@ -191,7 +192,7 @@ def issue_kubeconfig(cluster, username):
         )
 
 
-def page(start_response, status, content, extra_headers=(), *, version):
+def page(start_response, status, content, extra_headers=(), *, version, footer_html=""):
     """Сформировать HTML-ответ WSGI с запретом кеширования.
 
     Параметры
@@ -200,6 +201,7 @@ def page(start_response, status, content, extra_headers=(), *, version):
         content (str) — готовый HTML-фрагмент с экранированными внешними значениями.
         extra_headers (Iterable[tuple[str, str]]) — дополнительные заголовки.
         version (str) — версия сервиса для подписи страницы.
+        footer_html (str) — доверенный HTML из конфигурации администратора.
     Возвращает
         list[bytes] с HTML-страницей в UTF-8.
     """
@@ -207,7 +209,7 @@ def page(start_response, status, content, extra_headers=(), *, version):
             "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
             "<title>Создание kubeconfig</title></head><body><main>"
             f"<h1>Создание kubeconfig</h1>{content}</main>"
-            f"<footer><small>Версия {html.escape(version)}</small></footer></body></html>").encode("utf-8")
+            f"{footer_html}<footer><small>Версия {html.escape(version)}</small></footer></body></html>").encode("utf-8")
     start_response(f"{status.value} {status.phrase}", [
         ("Content-Type", "text/html; charset=utf-8"), ("Content-Length", str(len(data))),
         ("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff"),
@@ -216,6 +218,47 @@ def page(start_response, status, content, extra_headers=(), *, version):
         *extra_headers,
     ])
     return [data]
+
+
+def audit_requests(application, mode, days):
+    """Обернуть приложение WSGI и записывать результаты выдачи в журнал systemd.
+
+    application (Callable) — приложение, mode (str) — вариант входа,
+    days (int) — срок выдаваемого сертификата. Возвращает Callable WSGI.
+    """
+    logger = logging.getLogger("gunicorn.error")
+
+    def record(outcome, **fields):
+        """Записать исход outcome (str) и поля события fields без секретов."""
+        event = dict(date=datetime.now(timezone.utc).isoformat(), mode=mode,
+                     outcome=outcome, **fields)
+        level = logging.INFO if outcome == "issued" else logging.WARNING
+        logger.log(level, "kubeconfig_audit %s", json.dumps(event, ensure_ascii=False))
+
+    def audited(environ, start_response):
+        """Обработать запрос WSGI (dict, Callable) и вернуть ответ приложения."""
+        status_code = None
+
+        def capture(status, headers, exc_info=None):
+            """Передать статус (str), заголовки (list) и исключение WSGI."""
+            nonlocal status_code
+            result = start_response(status, headers, exc_info) if exc_info else start_response(status, headers)
+            status_code = int(status.split()[0])
+            return result
+
+        try:
+            response = application(environ, capture)
+        except Exception as exc:
+            record("failed", reason="program_error", error_type=type(exc).__name__)
+            raise
+        if status_code == 200 and "kubeconfig.issued_to" in environ:
+            record("issued", username=environ["kubeconfig.issued_to"], certificate_days=days)
+        elif status_code is not None and status_code >= 400:
+            default_reason = "program_error" if status_code >= 500 else "request_rejected"
+            record("failed", reason=environ.get("kubeconfig.failure", default_reason), http_status=status_code)
+        return response
+
+    return audited
 
 
 class PrivateHandler(WSGIRequestHandler):

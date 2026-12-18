@@ -2,6 +2,8 @@
 # Use http:// when nginx serves the site without TLS.
 # Browser origin, without a trailing slash. Omit the port for HTTPS on 443.
 origin = https://kubeconfig.example.com
+# Optional trusted HTML shown above the version footer. Indent continuation lines.
+# footer_html = <p>Поддержка<br>support@example.com</p>
 
 [backend]
 tls = true

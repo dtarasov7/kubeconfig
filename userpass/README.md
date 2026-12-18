@@ -4,11 +4,11 @@
 
 Пользователь открывает форму по HTTPS и вводит `sAMAccountName` и пароль Active Directory. Backend ищет единственную учётную запись в заданной ветке AD по LDAPS и проверяет пароль через LDAP bind с найденным DN. После успешного входа OpenSSL создаёт новый ключ RSA и CSR, подписывает клиентский сертификат и выводит в браузере готовый kubeconfig в формате YAML. Файл содержит адрес API, цепочку доверия для API, клиентский сертификат и закрытый ключ пользователя.
 
-Имя пользователя Kubernetes берётся из `sAMAccountName` и приводится к верхнему регистру. Например, если в AD хранится `Ivan.Petrov`, имя `IVAN.PETROV` попадёт в `CN` и должно использоваться в RBAC. Сервис не включает группы AD в сертификат и не меняет RBAC. [Аутентификация клиентским сертификатом в Kubernetes](https://kubernetes.io/docs/reference/access-authn-authz/authentication/#x509-client-certificates)
+Имя пользователя Kubernetes берётся из `sAMAccountName` и приводится к нижнему регистру. Например, если в AD хранится `Ivan.Petrov`, имя `ivan.petrov` попадёт в `CN` и должно использоваться в RBAC. Сервис не включает группы AD в сертификат и не меняет RBAC. [Аутентификация клиентским сертификатом в Kubernetes](https://kubernetes.io/docs/reference/access-authn-authz/authentication/#x509-client-certificates)
 
 ## Настройка
 
-На сервере нужны Python 3.8 с pip, OpenSSL 1.1.1 или новее, nginx с HTTPS и systemd. Ранее `venv/bin/gunicorn` запускал WSGI-сервер из виртуального окружения. Теперь systemd запускает [app.py](app.py) напрямую через Python 3.8. Локальный сервер использует стандартную библиотеку Python и обслуживает по одному запросу за раз. Зависимость `ldap3` устанавливается в каталог `vendor/`. [issuer_common.py](../issuer_common.py) содержит общую логику выпуска kubeconfig.
+На сервере нужны Python 3.8 с pip, OpenSSL 1.1.1 или новее, nginx с HTTPS и systemd. systemd запускает [app.py](app.py) напрямую через Python 3.8. Локальный сервер использует стандартную библиотеку Python и обслуживает по одному запросу за раз. Зависимость `ldap3` устанавливается в каталог `vendor/`. [issuer_common.py](../issuer_common.py) содержит общую логику выпуска kubeconfig.
 
 Заполните `issuer.ini.example` и сохраните его на сервере как `/etc/kubeconfig-issuer/issuer.ini`.
 
@@ -63,7 +63,7 @@ systemctl restart nginx
 
 После изменения `issuer.ini` выполните `systemctl restart kubeconfig-issuer`.
 
-Для обновления установленного сервиса добавьте секцию `[backend]` из шаблона в действующий INI, установите TLS-файлы, код и зависимости, обновите unit и конфигурацию nginx. Затем выполните `nginx -t`, `systemctl daemon-reload` и `systemctl restart kubeconfig-issuer nginx`. Проверьте строку `Kubeconfig issuer (userpass) v1.4.0 started` в `journalctl -u kubeconfig-issuer`.
+Проверьте строку `Kubeconfig issuer (userpass) v1.4.0 started` в `journalctl -u kubeconfig-issuer`.
 
 ## Проверка после установки
 
@@ -77,7 +77,7 @@ kubectl --kubeconfig=./kubeconfig auth can-i get pods -n default
 
 Ответ `no` означает, что запрошенное действие запрещено правилами авторизации. Для проверки конкретного разрешения используйте операцию и namespace, на которые у пользователя есть назначенные права. [Формат kubeconfig](https://kubernetes.io/docs/reference/config-api/kubeconfig.v1/)
 
-Python слушает HTTPS на `127.0.0.1:8443`. Параметры `[backend] host` и `port` в INI должны совпадать с адресом upstream в nginx. При обновлении замените прежний параметр `socket` на `host = 127.0.0.1` и `port = 8443`, обновите unit и выполните `systemctl daemon-reload`. Если nginx и Python размещены на разных серверах, укажите внутренний IPv4-адрес Python в обоих файлах и разрешите доступ к порту только серверу nginx.
+Python слушает HTTPS на `127.0.0.1:8443`. Параметры `[backend] host` и `port` в INI должны совпадать с адресом upstream в nginx. Если nginx и Python размещены на разных серверах, укажите внутренний IPv4-адрес Python в обоих файлах и разрешите доступ к порту только серверу nginx.
 
 ### Работа по HTTP и LDAP без TLS
 
@@ -96,3 +96,13 @@ Python слушает HTTPS на `127.0.0.1:8443`. Параметры `[backend]
 При сбое LDAP страница показывает этап операции, режим подключения, порт и код LDAP либо тип сетевой ошибки. Проверьте `journalctl -u kubeconfig-issuer -n 50` для получения адреса контроллера и подробностей отказа. Для LDAP на 389 проверьте `[ad] tls = false` и политику контроллера. Коды 8 и 13 указывают на требования к защите подключения. При ошибке служебного входа с кодом 49 проверьте служебную учётную запись.
 
 По умолчанию клиентский сертификат выпускается на 365 дней. Срок задаётся параметром `[kubernetes] certificate_days`. При выпуске сервис не сравнивает его с оставшимся сроком CA. Если CA истечёт раньше, Kubernetes может перестать принимать клиентский сертификат раньше указанной в нём даты.
+
+### Дополнительный текст страницы и журнал выдачи
+
+Для текста под формой добавьте необязательный параметр `footer_html` в существующую секцию `[web]`. Используйте доверенный HTML администратора, например `footer_html = <p>Поддержка<br>support@example.com</p>`. Для нескольких строк сделайте отступ на каждой строке продолжения.
+
+События с меткой `kubeconfig_audit` записываются в журнал systemd. Успешная выдача содержит дату UTC, имя пользователя и срок сертификата в днях. Отказ содержит дату и причину. Пароли, одноразовые коды, токены и содержимое kubeconfig в эти события не включаются.
+
+```bash
+journalctl -u kubeconfig-issuer --no-pager | grep -F kubeconfig_audit
+```

@@ -6,14 +6,13 @@ from functools import partial
 from http import HTTPStatus
 from urllib.parse import parse_qs
 
-from issuer_common import issue_kubeconfig, load_config, log_startup, page as render_page
+from issuer_common import audit_requests, issue_kubeconfig, load_config, log_startup, page as render_page
 from issuer_common import valid_username, validate_file, serve_backend
 
 
 MAX_FORM_BYTES = 8192
 VERSION = "v1.4.0"
 LOG = logging.getLogger(__name__)
-page = partial(render_page, version=VERSION)
 FORM = """
 <form action="/" method="post" accept-charset="UTF-8">
   <p><label>Имя в Active Directory<br>
@@ -25,6 +24,10 @@ FORM = """
   <button type="submit">Создать kubeconfig</button>
 </form>
 """
+
+
+class CredentialsRejected(Exception):
+    """AD отклонил bind пользователя с кодом 49."""
 
 
 class DirectoryError(Exception):
@@ -51,9 +54,9 @@ def authenticate(ad, username, password):
         username (str) — введённое короткое имя AD.
         password (str) — введённый пароль пользователя.
     Возвращает
-        str с именем sAMAccountName из AD или None при отказе либо неоднозначном поиске.
+        str с именем sAMAccountName из AD или None, если поиск не дал однозначного результата.
     Исключения
-        DirectoryError при сбое обращения к каталогу.
+        CredentialsRejected при отказе AD в пользовательском bind, DirectoryError при сбое LDAP.
     """
     from ldap3 import NONE, SIMPLE, SUBTREE, Connection, Server, Tls
     from ldap3.core.exceptions import LDAPException
@@ -112,8 +115,7 @@ def authenticate(ad, username, password):
         if login.bind():
             return account_name
         if (login.result or {}).get("result") == 49:  # AD отклонил пароль или вход для этой записи.
-            LOG.info("AD rejected user bind (LDAP 49)")
-            return None
+            raise CredentialsRejected()
         raise DirectoryError(stage, login.result)
     except (LDAPException, OSError) as exc:
         raise directory_failure(stage, exc) from exc
@@ -213,6 +215,8 @@ def create_app(config=None):
     if ad.getboolean("tls", fallback=True):
         validate_file(ad, "ca_cert")
 
+    page = partial(render_page, version=VERSION, footer_html=config["web"].get("footer_html", ""))
+
     def application(environ, start_response):
         """Показать форму или выдать kubeconfig после LDAPS-аутентификации.
 
@@ -232,6 +236,7 @@ def create_app(config=None):
         origin = environ.get("HTTP_ORIGIN")
         expected = config["web"]["origin"]
         if origin != expected:
+            environ["kubeconfig.failure"] = "origin_mismatch"
             received = origin[:512] if origin else "заголовок отсутствует"
             LOG.warning("Origin rejected expected=%r received=%r", expected, received)
             reason = ("Браузер прислал Origin, который отличается от настройки [web] origin."
@@ -242,19 +247,26 @@ def create_app(config=None):
                         '<p>Откройте форму по настроенному адресу. Если адрес совпадает, '
                         'проверьте передачу заголовка Origin через nginx.</p>')
         if environ.get("CONTENT_TYPE", "").split(";", 1)[0] != "application/x-www-form-urlencoded":
+            environ["kubeconfig.failure"] = "invalid_content_type"
             return page(start_response, HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "<p>Откройте форму входа.</p>")
 
         try:
             username, password = read_credentials(environ)
         except ValueError:
+            environ["kubeconfig.failure"] = "invalid_form"
             return page(start_response, HTTPStatus.BAD_REQUEST, "<p>Проверьте имя и пароль.</p>" + FORM)
 
         try:
             username = authenticate(ad, username, password)
+        except CredentialsRejected:
+            environ["kubeconfig.failure"] = "invalid_password_or_account_restricted"
+            return page(start_response, HTTPStatus.FORBIDDEN, "<p>Имя или пароль не подтверждены.</p>" + FORM)
         except (DirectoryError, LDAPException, OSError) as exc:
+            environ["kubeconfig.failure"] = "ldap_error"
             message = report_directory_error(ad, exc, password)
             return page(start_response, HTTPStatus.SERVICE_UNAVAILABLE, f"<p>{html.escape(message)}</p>" + FORM)
         if username is None:
+            environ["kubeconfig.failure"] = "unknown_or_unusable_account"
             return page(start_response, HTTPStatus.FORBIDDEN, "<p>Имя или пароль не подтверждены.</p>" + FORM)
 
         try:
@@ -263,13 +275,14 @@ def create_app(config=None):
             LOG.error("Certificate issuance failed (%s)", type(exc).__name__)
             return page(start_response, HTTPStatus.SERVICE_UNAVAILABLE, "<p>Выпуск сертификата недоступен.</p>" + FORM)
 
+        environ["kubeconfig.issued_to"] = username.lower()
         return page(start_response, HTTPStatus.OK,
                     '<p><label>Скопируйте содержимое в файл kubeconfig.<br>'
                     f'<textarea rows="24" cols="76" readonly>{html.escape(kubeconfig)}</textarea>'
                     '</label></p><p><a href="/">Вернуться к форме</a></p>')
 
     log_startup("userpass", VERSION)
-    return application
+    return audit_requests(application, "userpass", config["kubernetes"].getint("certificate_days", fallback=365))
 
 
 if __name__ == "__main__":

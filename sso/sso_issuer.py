@@ -19,12 +19,11 @@ from urllib.parse import parse_qs, quote_plus, urlencode, urlsplit
 import jwt
 from jwt.algorithms import RSAAlgorithm
 
-from issuer_common import issue_kubeconfig, load_config, log_startup, page, serve_backend, valid_username
+from issuer_common import audit_requests, issue_kubeconfig, load_config, log_startup, page, serve_backend, valid_username
 
 
 LOG = logging.getLogger(__name__)
 VERSION = "v1.4.0"
-render_page = partial(page, version=VERSION)
 SUBJECT = re.compile(r"[\x21-\x7e]{1,255}")
 COOKIE = "kubeconfig-sso"
 
@@ -190,11 +189,12 @@ def create_app(config):
 
     При неверных привязках возникает ValueError, при недоступности SSO — ошибка обнаружения.
     """
+    render_page = partial(page, version=VERSION, footer_html=config["web"].get("footer_html", ""))
     origin = config["web"]["origin"]
     sessions = Sessions(config["sso"], secure=origin.startswith("https://"))
     provider = Provider(config["sso"], origin)
     accounts = config["subjects"]
-    names = {subject: username.upper() for username, subject in accounts.items()}
+    names = {subject: username.lower() for username, subject in accounts.items()}
     if not names or len(names) != len(accounts) or len(set(names.values())) != len(names) or any(
         not valid_username(username) or not SUBJECT.fullmatch(subject) or "," in subject
         for subject, username in names.items()
@@ -209,6 +209,7 @@ def create_app(config):
         if method != "GET" and (path != "/" or method != "POST"):
             return render_page(start_response, HTTPStatus.METHOD_NOT_ALLOWED, "<p>Метод недоступен.</p>")
         if method == "POST" and environ.get("HTTP_ORIGIN") != origin:
+            environ["kubeconfig.failure"] = "origin_mismatch"
             return render_page(start_response, HTTPStatus.FORBIDDEN, "<p>Запрос отклонён.</p>")
 
         try:
@@ -223,6 +224,7 @@ def create_app(config):
                     raise ValueError("Missing code")
                 claims = provider.identify(code, data)
                 if claims["sub"] not in names:
+                    environ["kubeconfig.failure"] = "unmapped_sso_account"
                     return render_page(start_response, HTTPStatus.FORBIDDEN,
                                        "<p>Для вашей учётной записи не настроено имя Kubernetes.</p>")
                 # Меняем идентификатор после входа. Токены на диск не записываем.
@@ -241,6 +243,7 @@ def create_app(config):
         except (OSError, HTTPException, jwt.PyJWTError, CookieError, ValueError, KeyError,
                 TypeError, AttributeError, OverflowError) as exc:
             LOG.warning("SSO failed (%s)", type(exc).__name__)
+            environ["kubeconfig.failure"] = "sso_failure"
             return render_page(start_response, HTTPStatus.UNAUTHORIZED,
                                '<p>Вход не подтверждён. <a href="/">Войти снова</a>.</p>')
 
@@ -256,13 +259,14 @@ def create_app(config):
             return render_page(start_response, HTTPStatus.SERVICE_UNAVAILABLE,
                                '<p>Выпуск сертификата недоступен. <a href="/">Вернуться к форме</a>.</p>')
 
+        environ["kubeconfig.issued_to"] = username.lower()
         return render_page(start_response, HTTPStatus.OK,
                            '<p><label>Скопируйте содержимое в файл kubeconfig.<br>'
                            f'<textarea rows="24" cols="76" readonly>{html.escape(kubeconfig)}</textarea>'
                            '</label></p><p><a href="/">Вернуться к форме</a></p>')
 
     log_startup("sso", VERSION)
-    return application
+    return audit_requests(application, "sso", config["kubernetes"].getint("certificate_days", fallback=365))
 
 
 if __name__ == "__main__":

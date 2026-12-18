@@ -17,13 +17,12 @@ from urllib.parse import parse_qs, urlsplit
 
 import gssapi
 
-from issuer_common import issue_kubeconfig, load_config, log_startup, page as render_page
+from issuer_common import audit_requests, issue_kubeconfig, load_config, log_startup, page as render_page
 from issuer_common import valid_username
 
 
 LOG = logging.getLogger(__name__)
 VERSION = "v1.4.0"
-page = partial(render_page, version=VERSION)
 COOKIE_NAME = "kubeconfig-request"
 TOKEN_ALPHABET = re.compile(r"[A-Za-z0-9_-]+")
 HOST_AND_PORT = re.compile(r"[a-z0-9.-]+(?::[0-9]+)?")
@@ -265,7 +264,7 @@ def create_app():
         raise ValueError("Expected 10 <= code_seconds <= request_seconds <= 900")
     mappings = dict(config["principals"]) if "principals" in config else {}
     if (any(not principal_in_realm(principal, realm) or not valid_username(user) or "@" in user
-            for principal, user in mappings.items()) or len({user.upper() for user in mappings.values()}) != len(mappings)):
+            for principal, user in mappings.items()) or len({user.lower() for user in mappings.values()}) != len(mappings)):
         raise ValueError("[principals] expected distinct local usernames mapped from the configured realm")
 
     keytab = Path(kerberos["keytab"])
@@ -280,6 +279,8 @@ def create_app():
         raise ValueError("[kerberos] database must be an absolute path")
     database.parent.mkdir(mode=0o700, exist_ok=True)
     exchanges = Exchanges(database, request_seconds, code_seconds)
+
+    page = partial(render_page, version=VERSION, footer_html=config["web"].get("footer_html", ""))
 
     def application(environ, start_response):
         """Обслужить обмен билета на код или выдачу kubeconfig в браузере.
@@ -298,23 +299,28 @@ def create_app():
                     return text_response(start_response, HTTPStatus.METHOD_NOT_ALLOWED, "Use POST.",
                                          [("Allow", "POST")])
                 if environ.get("HTTP_ORIGIN"):
+                    environ["kubeconfig.failure"] = "browser_token_request"
                     return text_response(start_response, HTTPStatus.FORBIDDEN, "Use the terminal command.")
                 principal, reply = accept_kerberos(environ.get("HTTP_AUTHORIZATION", ""), credentials)
                 auth_headers = [("WWW-Authenticate", reply)] if reply else []
                 if principal is None:
+                    environ["kubeconfig.failure"] = "kerberos_authentication_failed"
                     return text_response(start_response, HTTPStatus.UNAUTHORIZED,
                                          "Kerberos authentication required.", auth_headers)
-                username = mappings.get(principal, principal).upper()
+                username = mappings.get(principal, principal).lower()
                 if not principal_in_realm(principal, realm) or not valid_username(username):
+                    environ["kubeconfig.failure"] = "kerberos_identity_rejected"
                     return text_response(start_response, HTTPStatus.FORBIDDEN,
                                          "Kerberos identity not permitted.", auth_headers)
                 try:
                     request = field(environ, "request")
                 except ValueError:
+                    environ["kubeconfig.failure"] = "invalid_request_id"
                     return text_response(start_response, HTTPStatus.BAD_REQUEST,
                                          "Invalid request identifier.", auth_headers)
                 code = exchanges.confirm(request, username)
                 if code is None:
+                    environ["kubeconfig.failure"] = "invalid_or_expired_request"
                     return text_response(start_response, HTTPStatus.CONFLICT,
                                          "Open a new browser request.", auth_headers)
                 return text_response(start_response, HTTPStatus.OK, code, auth_headers)
@@ -340,6 +346,7 @@ def create_app():
                 return page(start_response, HTTPStatus.METHOD_NOT_ALLOWED,
                             "<p>Метод недоступен.</p>", [("Allow", "GET, POST")])
             if environ.get("HTTP_ORIGIN") != origin:
+                environ["kubeconfig.failure"] = "origin_mismatch"
                 return page(start_response, HTTPStatus.FORBIDDEN, "<p>Запрос отклонён.</p>")
 
             try:
@@ -349,15 +356,18 @@ def create_app():
             except (ValueError, KeyError, CookieError):
                 browser = ""
             if not valid_token(browser, 43):
+                environ["kubeconfig.failure"] = "missing_or_invalid_browser_cookie"
                 return page(start_response, HTTPStatus.BAD_REQUEST,
                             '<p>Откройте <a href="/">новую форму</a>.</p>')
             username = exchanges.redeem(browser, code)
             if username is None:
+                environ["kubeconfig.failure"] = "invalid_or_expired_code"
                 return page(start_response, HTTPStatus.FORBIDDEN,
                             '<p>Код недействителен. Вернитесь к форме или <a href="/">начните заново</a>.</p>')
 
             # Код уже погашен. При сбое OpenSSL понадобится новый запрос.
             kubeconfig = issue_kubeconfig(config["kubernetes"], username)
+            environ["kubeconfig.issued_to"] = username.lower()
             return page(start_response, HTTPStatus.OK,
                         '<p><label>Скопируйте содержимое в файл kubeconfig.<br>'
                         f'<textarea rows="24" cols="76" readonly>{html.escape(kubeconfig)}</textarea>'
@@ -370,4 +380,4 @@ def create_app():
                         '<p>Сервис недоступен. <a href="/">Начните заново</a> позже.</p>')
 
     log_startup("kerberos", VERSION)
-    return application
+    return audit_requests(application, "kerberos", config["kubernetes"].getint("certificate_days", fallback=365))
