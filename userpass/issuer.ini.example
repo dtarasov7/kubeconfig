@@ -1,14 +1,18 @@
 [web]
+# Use http:// when nginx serves the site without TLS.
 # Browser origin, without a trailing slash. Omit the port for HTTPS on 443.
 origin = https://kubeconfig.example.com
 
 [backend]
+tls = true
 host = 127.0.0.1
 port = 8443
 certificate = /etc/kubeconfig-issuer/backend.fullchain.pem
 key = /etc/kubeconfig-issuer/backend.key
 
 [ad]
+# Set tls = false and port = 389 for plain LDAP.
+tls = true
 host = dc01.example.com
 port = 636
 ca_cert = /etc/kubeconfig-issuer/ad-ca.pem

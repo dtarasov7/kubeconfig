@@ -1,3 +1,5 @@
+# HTTP frontend: use listen 80 and remove ssl_* and Strict-Transport-Security.
+# HTTP backend: use http:// in every proxy_pass and remove proxy_ssl_* directives.
 # Include this file in nginx's http context, for example via conf.d/*.conf.
 map $request_method $kubeconfig_login_key {
     default "";

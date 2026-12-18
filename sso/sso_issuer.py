@@ -19,14 +19,14 @@ from urllib.parse import parse_qs, quote_plus, urlencode, urlsplit
 import jwt
 from jwt.algorithms import RSAAlgorithm
 
-from issuer_common import issue_kubeconfig, load_config, log_startup, page, serve_https, valid_username
+from issuer_common import issue_kubeconfig, load_config, log_startup, page, serve_backend, valid_username
 
 
 LOG = logging.getLogger(__name__)
-VERSION = "v1.1.0"
+VERSION = "v1.2.0"
 render_page = partial(page, version=VERSION)
 SUBJECT = re.compile(r"[\x21-\x7e]{1,255}")
-COOKIE = "__Host-kubeconfig-sso"
+COOKIE = "kubeconfig-sso"
 
 
 def endpoint(url):
@@ -132,8 +132,12 @@ class Provider:
 class Sessions:
     """Файлы попыток входа и сессий одного последовательного процесса."""
 
-    def __init__(self, settings):
-        """Проверить каталог и срок из settings (SectionProxy), иначе вызвать ValueError."""
+    def __init__(self, settings, secure):
+        """Проверить settings (SectionProxy) и настроить cookie по secure (bool).
+
+        Неверные параметры вызывают ValueError."""
+        self.cookie_name = "__Host-" + COOKIE if secure else COOKIE + "-http"
+        self.cookie_security = "Secure; " if secure else ""
         self.root = Path(settings["state_dir"])
         self.ttl = settings.getint("session_seconds")
         info = self.root.stat()
@@ -151,7 +155,7 @@ class Sessions:
         path = self.root / hashlib.sha256(token.encode()).hexdigest()
         with path.open("x", encoding="utf-8") as file:
             json.dump(dict(data, expires=expires), file)
-        return ("Set-Cookie", f"{COOKIE}={token}; Path=/; Secure; HttpOnly; SameSite=Lax; "
+        return ("Set-Cookie", f"{self.cookie_name}={token}; Path=/; {self.cookie_security}HttpOnly; SameSite=Lax; "
                 f"Max-Age={max(1, int(expires - time.time()))}")
 
     def read(self, environ, consume=False):
@@ -166,7 +170,7 @@ class Sessions:
                 if re.fullmatch("[0-9a-f]{64}", path.name) and path.stat().st_mtime < now - 3600:
                     path.unlink()
             self.cleanup_at = now + 60
-        cookie = SimpleCookie(environ.get("HTTP_COOKIE", "")).get(COOKIE)
+        cookie = SimpleCookie(environ.get("HTTP_COOKIE", "")).get(self.cookie_name)
         if not cookie or not re.fullmatch(r"[\w-]{43}", cookie.value, re.ASCII):
             return {}
         path = self.root / hashlib.sha256(cookie.value.encode()).hexdigest()
@@ -187,7 +191,7 @@ def create_app(config):
     При неверных привязках возникает ValueError, при недоступности SSO — ошибка обнаружения.
     """
     origin = config["web"]["origin"]
-    sessions = Sessions(config["sso"])
+    sessions = Sessions(config["sso"], secure=origin.startswith("https://"))
     provider = Provider(config["sso"], origin)
     accounts = config["subjects"]
     names = {subject: username for username, subject in accounts.items()}
@@ -263,4 +267,4 @@ def create_app(config):
 
 if __name__ == "__main__":
     config = load_config(preserve_key_case=True)
-    serve_https(config["backend"], create_app(config))
+    serve_backend(config["backend"], create_app(config))

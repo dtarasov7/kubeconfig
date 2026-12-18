@@ -1,4 +1,5 @@
 [web]
+# Use http:// when nginx serves the site without TLS.
 origin = https://config-sso.xx.local
 
 [subjects]
@@ -16,6 +17,7 @@ certificate_days = 1
 openssl = /usr/bin/openssl
 
 [backend]
+tls = true
 host = 127.0.0.1
 port = 8445
 certificate = /etc/kubeconfig-sso/backend.fullchain.pem

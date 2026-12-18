@@ -4,7 +4,7 @@
 
 Здесь два разных объекта. **Kerberos-билет** получает и отправляет `curl.exe` автоматически. **Одноразовый код** из 24 символов возвращает Python после проверки билета. Именно этот код Иванов копирует из PowerShell в веб-форму. [Схема входа в PlantUML](kerberos-login.puml)
 
-Версия `v1.1.0` отображается внизу веб-страницы и записывается в журнал при запуске. [История версий](CHANGELOG.md)
+Версия `v1.2.0` отображается внизу веб-страницы и записывается в журнал при запуске. [История версий](CHANGELOG.md)
 
 ## Действия Иванова на rd02.xx.local
 
@@ -61,7 +61,7 @@ setspn -Q HTTP/config.xx.local
 
 ### На config.xx.local — установка keytab и сервиса
 
-Используйте [шаблон INI](issuer.ini.example) и [шаблон nginx](nginx.conf.example) из этого каталога. В них уже подставлено имя `config.xx.local`. Для обновления установленного сервиса скопируйте `kerberos/kerberos_issuer.py` и `issuer_common.py` в `/opt/kubeconfig-kerberos/` и перезапустите `kubeconfig-kerberos`. Проверьте строку `Kubeconfig issuer (kerberos) v1.1.0 started` в `journalctl -u kubeconfig-kerberos`.
+Используйте [шаблон INI](issuer.ini.example) и [шаблон nginx](nginx.conf.example) из этого каталога. В них уже подставлено имя `config.xx.local`. Для обновления установленного сервиса скопируйте `kerberos/kerberos_issuer.py` и `issuer_common.py` в `/opt/kubeconfig-kerberos/` и перезапустите `kubeconfig-kerberos`. Проверьте строку `Kubeconfig issuer (kerberos) v1.2.0 started` в `journalctl -u kubeconfig-kerberos`.
 
 Для новой установки нужны Python 3.8 с `venv`, OpenSSL, systemd, nginx и MIT Kerberos. Python-пакеты указаны в [requirements.txt](requirements.txt). Для сборки `gssapi` из исходников нужны компилятор C, заголовки Python 3.8 и пакет разработки MIT Kerberos с `krb5-config`. В Debian-подобных системах это обычно `build-essential`, `python3.8-dev` и `libkrb5-dev`. [Версия python-gssapi для Python 3.8](https://pypi.org/project/gssapi/1.9.0/)
 
@@ -175,3 +175,12 @@ curl --fail --noproxy '*' --resolve kubeconfig-backend.config.xx.local:8444:127.
 | Сервис не запускается или возвращает 503 | Выполните `journalctl -u kubeconfig-kerberos` на `config.xx.local`. Проверьте доступ пользователя `kubeconfig` к keytab, SQLite и ключу CA. |
 
 После установки проверьте повторное использование кода и ввод кода в другом профиле браузера. Оба запроса должны быть отклонены. Включайте в журналы только сведения, нужные для диагностики, без `Authorization`, cookie и тел запросов.
+
+### Работа по HTTP
+
+Kerberos-клиент получает билет у контроллера домена по протоколу Kerberos. Python проверяет его локально по keytab. Здесь нет LDAP-подключения и настройки TLS для AD.
+
+- **nginx → Python.** Уберите параметры `--certfile` и `--keyfile` из `ExecStart` Gunicorn, сохранив `--bind 127.0.0.1:8444`. В nginx замените `https://` на `http://` в обеих директивах `proxy_pass` для `/` и `/token` и уберите директивы `proxy_ssl_*`.
+- **Браузер и curl → nginx.** Замените `listen 443 ssl;` на `listen 80;`, уберите директивы `ssl_*` и заголовок Strict-Transport-Security. Установите `[web] origin = http://config.xx.local` с фактическим адресом. Форма автоматически сформирует команду curl с HTTP. Имя SPN остаётся `HTTP/config.xx.local`. Билет приложения, код, cookie и выданный закрытый ключ проходят через HTTP. Используйте этот режим на изолированном тестовом стенде.
+
+Проверьте конфигурацию командой `nginx -t`. При изменении unit выполните `systemctl daemon-reload`. Перезапустите `kubeconfig-kerberos` и перечитайте конфигурацию nginx. Для прямой проверки HTTP-бэкенда выполните `curl --fail http://127.0.0.1:8444/`.

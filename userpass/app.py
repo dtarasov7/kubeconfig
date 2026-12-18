@@ -7,11 +7,11 @@ from http import HTTPStatus
 from urllib.parse import parse_qs
 
 from issuer_common import issue_kubeconfig, load_config, log_startup, page as render_page
-from issuer_common import valid_username, validate_file, serve_https
+from issuer_common import valid_username, validate_file, serve_backend
 
 
 MAX_FORM_BYTES = 8192
-VERSION = "v1.1.0"
+VERSION = "v1.2.0"
 LOG = logging.getLogger(__name__)
 page = partial(render_page, version=VERSION)
 FORM = """
@@ -43,9 +43,12 @@ def authenticate(ad, username, password):
     from ldap3.core.exceptions import LDAPException
     from ldap3.utils.conv import escape_filter_chars
 
-    tls = Tls(validate=ssl.CERT_REQUIRED, ca_certs_file=ad["ca_cert"], sni=ad["host"],
-              ssl_options=[ssl.OP_NO_TLSv1, ssl.OP_NO_TLSv1_1])
-    server = Server(ad["host"], port=ad.getint("port"), use_ssl=True, tls=tls,
+    use_tls = ad.getboolean("tls", fallback=True)
+    tls = None
+    if use_tls:
+        tls = Tls(validate=ssl.CERT_REQUIRED, ca_certs_file=ad["ca_cert"], sni=ad["host"],
+                  ssl_options=[ssl.OP_NO_TLSv1, ssl.OP_NO_TLSv1_1])
+    server = Server(ad["host"], port=ad.getint("port"), use_ssl=use_tls, tls=tls,
                     get_info=NONE, connect_timeout=5)
     options = dict(authentication=SIMPLE, auto_referrals=False, receive_timeout=5,
                    check_names=False)
@@ -132,7 +135,8 @@ def create_app(config=None):
     for name in ("host", "base_dn", "bind_dn", "bind_password"):
         if not ad[name]:
             raise ValueError(f"[ad] {name} is required")
-    validate_file(ad, "ca_cert")
+    if ad.getboolean("tls", fallback=True):
+        validate_file(ad, "ca_cert")
 
     def application(environ, start_response):
         """Показать форму или выдать kubeconfig после LDAPS-аутентификации.
@@ -185,4 +189,4 @@ def create_app(config=None):
 
 if __name__ == "__main__":
     config = load_config()
-    serve_https(config["backend"], create_app(config))
+    serve_backend(config["backend"], create_app(config))

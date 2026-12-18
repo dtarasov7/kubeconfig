@@ -1,4 +1,5 @@
 [web]
+# Use http:// when nginx serves the site without TLS.
 origin = https://config.xx.local
 
 [kerberos]

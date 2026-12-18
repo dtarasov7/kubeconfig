@@ -22,9 +22,9 @@ from issuer_common import valid_username
 
 
 LOG = logging.getLogger(__name__)
-VERSION = "v1.1.0"
+VERSION = "v1.2.0"
 page = partial(render_page, version=VERSION)
-COOKIE_NAME = "__Host-kubeconfig-request"
+COOKIE_NAME = "kubeconfig-request"
 TOKEN_ALPHABET = re.compile(r"[A-Za-z0-9_-]+")
 HOST_AND_PORT = re.compile(r"[a-z0-9.-]+(?::[0-9]+)?")
 
@@ -248,11 +248,15 @@ def create_app():
     config = load_config(preserve_key_case=True)
     kerberos = config["kerberos"]
     realm = kerberos["realm"]
-    token_url = config["web"]["origin"] + "/token"
+    origin = config["web"]["origin"]
+    secure = origin.startswith("https://")
+    cookie_name = "__Host-" + COOKIE_NAME if secure else COOKIE_NAME + "-http"
+    cookie_security = "Secure; " if secure else ""
+    token_url = origin + "/token"
     url = urlsplit(token_url)
-    if (url.scheme != "https" or not HOST_AND_PORT.fullmatch(url.netloc) or not url.hostname
-            or url.port == 0 or token_url != f"https://{url.netloc}/token"):
-        raise ValueError("[web] origin must be https://host[:port]")
+    if (not HOST_AND_PORT.fullmatch(url.netloc) or not url.hostname
+            or url.port == 0 or token_url != f"{url.scheme}://{url.netloc}/token"):
+        raise ValueError("[web] origin must be http(s)://host[:port]")
     if not re.fullmatch(r"[A-Z0-9][A-Z0-9.-]*", realm):
         raise ValueError("[kerberos] invalid AD realm")
     request_seconds = kerberos.getint("request_seconds")
@@ -329,19 +333,19 @@ def create_app():
                     'autocomplete="off" spellcheck="false" autocapitalize="none"></label></p>'
                     '<button type="submit">Создать kubeconfig</button></form>'
                 )
-                cookie = (f"{COOKIE_NAME}={browser}; Path=/; Max-Age={request_seconds}; "
-                          "Secure; HttpOnly; SameSite=Strict")
+                cookie = (f"{cookie_name}={browser}; Path=/; Max-Age={request_seconds}; "
+                          f"{cookie_security}HttpOnly; SameSite=Strict")
                 return page(start_response, HTTPStatus.OK, content, [("Set-Cookie", cookie)])
             if method != "POST":
                 return page(start_response, HTTPStatus.METHOD_NOT_ALLOWED,
                             "<p>Метод недоступен.</p>", [("Allow", "GET, POST")])
-            if environ.get("HTTP_ORIGIN") != config["web"]["origin"]:
+            if environ.get("HTTP_ORIGIN") != origin:
                 return page(start_response, HTTPStatus.FORBIDDEN, "<p>Запрос отклонён.</p>")
 
             try:
                 code = field(environ, "code")
                 cookies = SimpleCookie(environ.get("HTTP_COOKIE", ""))
-                browser = cookies[COOKIE_NAME].value
+                browser = cookies[cookie_name].value
             except (ValueError, KeyError, CookieError):
                 browser = ""
             if not valid_token(browser, 43):

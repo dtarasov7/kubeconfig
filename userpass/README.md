@@ -1,6 +1,6 @@
 # Выдача kubeconfig с паролем AD
 
-Версия `v1.1.0` отображается внизу веб-страницы и записывается в журнал при запуске. [История версий](CHANGELOG.md)
+Версия `v1.2.0` отображается внизу веб-страницы и записывается в журнал при запуске. [История версий](CHANGELOG.md)
 
 Пользователь открывает форму по HTTPS и вводит `sAMAccountName` и пароль Active Directory. Backend ищет единственную учётную запись в заданной ветке AD по LDAPS и проверяет пароль через LDAP bind с найденным DN. После успешного входа OpenSSL создаёт новый ключ RSA и CSR, подписывает клиентский сертификат и выводит в браузере готовый kubeconfig в формате JSON. Файл содержит адрес API, цепочку доверия для API, клиентский сертификат и закрытый ключ пользователя.
 
@@ -14,8 +14,8 @@
 
 | Параметры | Значение |
 | --- | --- |
-| `[web] origin` | Публичный HTTPS-адрес формы с именем хоста в нижнем регистре, без завершающего слеша. Укажите порт, если он отличается от `443`. |
-| `[ad] host`, `port`, `ca_cert` | DNS-имя контроллера из сертификата LDAPS, порт и файл PEM доверенного CA для LDAPS. |
+| `[web] origin` | Публичный HTTP- или HTTPS-адрес формы с именем хоста в нижнем регистре, без завершающего слеша. Укажите порт, если он отличается от стандартного порта схемы. |
+| `[ad] host`, `port`, `tls`, `ca_cert` | Имя контроллера, порт, переключатель LDAPS и PEM-файл доверенного CA при включённом TLS. |
 | `[ad] base_dn`, `bind_dn`, `bind_password` | Ветка поиска пользователей и реквизиты отдельной учётной записи AD с доступом на чтение этой ветки. Сервис подключается к одному домену. |
 | `[kubernetes] name`, `server` | Имя кластера в kubeconfig и адрес `https://хост:порт`, доступный пользователям. DNS-имя или IP должен входить в SAN сертификата API. |
 | `client_ca_cert`, `client_ca_key` | PEM-сертификат подписывающего CA и соответствующий незашифрованный ключ. API-сервер должен доверять этому CA через `--client-ca-file`. Шаблон рассчитан на прямую подпись CA, которому доверяет API-сервер. |
@@ -61,7 +61,7 @@ systemctl restart nginx
 
 После изменения `issuer.ini` выполните `systemctl restart kubeconfig-issuer`.
 
-Для обновления установленного сервиса добавьте секцию `[backend]` из шаблона в действующий INI, установите TLS-файлы, код и зависимости, обновите unit и конфигурацию nginx. Затем выполните `nginx -t`, `systemctl daemon-reload` и `systemctl restart kubeconfig-issuer nginx`. Проверьте строку `Kubeconfig issuer (userpass) v1.1.0 started` в `journalctl -u kubeconfig-issuer`.
+Для обновления установленного сервиса добавьте секцию `[backend]` из шаблона в действующий INI, установите TLS-файлы, код и зависимости, обновите unit и конфигурацию nginx. Затем выполните `nginx -t`, `systemctl daemon-reload` и `systemctl restart kubeconfig-issuer nginx`. Проверьте строку `Kubeconfig issuer (userpass) v1.2.0 started` в `journalctl -u kubeconfig-issuer`.
 
 ## Проверка после установки
 
@@ -76,3 +76,13 @@ kubectl --kubeconfig=./kubeconfig auth can-i get pods -n default
 Ответ `no` означает, что запрошенное действие запрещено правилами авторизации. Для проверки конкретного разрешения используйте операцию и namespace, на которые у пользователя есть назначенные права. [Формат kubeconfig](https://kubernetes.io/docs/reference/config-api/kubeconfig.v1/)
 
 Python слушает HTTPS на `127.0.0.1:8443`. Параметры `[backend] host` и `port` в INI должны совпадать с адресом upstream в nginx. При обновлении замените прежний параметр `socket` на `host = 127.0.0.1` и `port = 8443`, обновите unit и выполните `systemctl daemon-reload`. Если nginx и Python размещены на разных серверах, укажите внутренний IPv4-адрес Python в обоих файлах и разрешите доступ к порту только серверу nginx.
+
+### Работа по HTTP и LDAP без TLS
+
+Каждый участок настраивается независимо. По умолчанию используется TLS.
+
+- **Python → AD.** Для LDAPS задайте `[ad] tls = true`, `port = 636` и `ca_cert`. Для обычного LDAP задайте `tls = false` и `port = 389` или фактический порт контроллера. В этом режиме `ca_cert` можно убрать. LDAP Simple Bind передаёт пароли сервисной и пользовательской учётных записей открытым текстом. Контроллер с обязательной LDAP-подписью может отклонить такой вход. [Политика LDAP signing в AD](https://learn.microsoft.com/en-us/troubleshoot/windows-server/active-directory/enable-ldap-signing-in-windows-server)
+- **nginx → Python.** Задайте `[backend] tls = false` и замените `proxy_pass https://kubeconfig_issuer;` на `proxy_pass http://kubeconfig_issuer;`. Уберите директивы `proxy_ssl_*`. Поля `certificate` и `key` для этого режима можно убрать. Оставьте upstream на loopback.
+- **Браузер → nginx.** Замените `listen 443 ssl;` на `listen 80;`, уберите директивы `ssl_*` и заголовок Strict-Transport-Security. Установите `[web] origin = http://kubeconfig.example.com` с фактическим именем и портом, если он отличается от 80. Браузер передаёт пароль и получает закрытый ключ по незашифрованному соединению. Такой режим подходит для изолированного тестового стенда.
+
+Выполните `nginx -t`, перезапустите `kubeconfig-issuer` и перечитайте конфигурацию nginx. Для прямой проверки HTTP-бэкенда выполните `curl --fail http://127.0.0.1:8443/`.
