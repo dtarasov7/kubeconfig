@@ -1,6 +1,6 @@
 # Выдача kubeconfig с паролем AD
 
-Версия `v1.5.0` отображается внизу веб-страницы и записывается в журнал при запуске. [История версий](CHANGELOG.md)
+Версия `v1.7.0` отображается внизу веб-страницы и записывается в журнал при запуске. [История версий](CHANGELOG.md)
 
 Пользователь открывает форму по HTTPS и вводит `sAMAccountName` и пароль Active Directory. Backend ищет единственную учётную запись в заданной ветке AD по LDAPS и проверяет пароль через LDAP bind с найденным DN. После успешного входа OpenSSL создаёт новый ключ RSA и CSR, подписывает клиентский сертификат и выводит в браузере готовый kubeconfig в формате YAML. Файл содержит адрес API, цепочку доверия для API, клиентский сертификат и закрытый ключ пользователя.
 
@@ -16,7 +16,7 @@
 
 ## Настройка
 
-На сервере нужны Python 3.8 с pip, OpenSSL 1.1.1 или новее, nginx с HTTPS и systemd. systemd запускает [app.py](app.py) напрямую через Python 3.8. Локальный сервер использует стандартную библиотеку Python и обслуживает по одному запросу за раз. Зависимость `ldap3` устанавливается в каталог `vendor/`. [issuer_common.py](../issuer_common.py) содержит общую логику выпуска kubeconfig.
+На сервере нужны Python 3.8 с pip, OpenSSL 1.1.1 или новее, nginx с HTTPS и systemd. systemd запускает [kebeconfig-issuer.py](kebeconfig-issuer.py) напрямую через Python 3.8. Локальный сервер использует стандартную библиотеку Python и обслуживает по одному запросу за раз. Зависимость `ldap3` устанавливается в каталог `vendor/`. [issuer_common.py](../issuer_common.py) содержит общую логику выпуска kubeconfig.
 
 Заполните `issuer.ini.example` и сохраните его на сервере как `/etc/kubeconfig-issuer/issuer.ini`.
 
@@ -39,7 +39,7 @@ getent group kubeconfig-web >/dev/null || groupadd --system kubeconfig-web
 id kubeconfig >/dev/null 2>&1 || useradd --system --gid kubeconfig-web --no-create-home --shell /sbin/nologin kubeconfig
 
 install -d -m 0755 /opt/kubeconfig-issuer /etc/kubeconfig-issuer
-install -m 0644 userpass/app.py userpass/requirements.txt issuer_common.py /opt/kubeconfig-issuer/
+install -m 0644 userpass/kebeconfig-issuer.py userpass/requirements.txt issuer_common.py /opt/kubeconfig-issuer/
 python3.8 -m pip install --target /opt/kubeconfig-issuer/vendor -r /opt/kubeconfig-issuer/requirements.txt
 
 install -o kubeconfig -m 0400 userpass/issuer.ini.example /etc/kubeconfig-issuer/issuer.ini
@@ -71,7 +71,7 @@ systemctl restart nginx
 
 После изменения `issuer.ini` выполните `systemctl restart kubeconfig-issuer`.
 
-Проверьте строку `Kubeconfig issuer (userpass) v1.5.0 started` в `journalctl -u kubeconfig-issuer`.
+Проверьте строку `Kubeconfig issuer (userpass) v1.7.0 started` в `journalctl -u kubeconfig-issuer`.
 
 ## Проверка после установки
 
@@ -116,3 +116,36 @@ Python слушает HTTPS на `127.0.0.1:8443`. Параметры `[backend]
 ```bash
 journalctl -u kubeconfig-issuer --no-pager | grep -F kubeconfig_audit
 ```
+
+
+## Допуск к выдаче и защита входа
+
+В `[ad] allowed_group_dns` укажите полные DN разрешённых групп, по одному на строку. Строки продолжения начинаются с отступа. Сервис требует хотя бы одну группу. Достаточно прямого членства в любой из перечисленных групп по атрибуту memberOf. Вложенное членство и основная группа AD здесь не учитываются.
+
+Служебный поиск проверяет членство и читает userAccountControl и msDS-User-Account-Control-Computed. Отключённые и заблокированные в AD записи отклоняются до проверки пароля. Если контроллер не вернул оба атрибута, выдача отклоняется. Используйте контроллер AD с доступом к атрибутам домена пользователя.
+
+По умолчанию допускаются три проверки пароля на учётную запись в течение 900 секунд от первой попытки. Попытка записывается перед bind. При успешном bind счётчик сбрасывается, а при тайм-ауте или сбое он сохраняется. Лимит действует независимо от IP и регистра имени. SQLite хранит счётчики между перезапусками. Каталог по умолчанию создаёт systemd. Для собственного пути к базе настройте права записи и ограничения unit. Аудит различает `attempt_limit`, `disabled_or_locked_account` и `unknown_or_disallowed_account`.
+
+Для входа нужен современный браузер по HTTPS, который отправляет Fetch Metadata. Форма использует cookie и одноразовый токен на пять минут. После отказа откройте новую форму. Обычный POST из curl будет отклонён. Клиент, способный получить форму и воспроизвести браузерный HTTP-обмен, может имитировать браузер. Режим внешнего HTTP обычно несовместим с этой проверкой, поскольку браузеры не посылают Fetch Metadata по небезопасному соединению.
+
+При установке v1.7.0 замените Python-файл, unit и шаблон nginx, добавьте `allowed_group_dns` в рабочий INI. Проверьте конфигурацию командой `nginx -t`, затем выполните `systemctl daemon-reload` и перезапустите сервис и nginx.
+
+
+## Одноразовые токены администратора
+
+В шаблоне `[token] enabled = true`. Для включения в действующей установке добавьте секцию из шаблона и перезапустите сервис. Если секция отсутствует или задано `enabled = false`, поле токена скрыто и действует вход по паролю AD. По умолчанию токен действует 60 минут и допускает три попытки проверки. База хранится в `/var/lib/kubeconfig-issuer/tokens.sqlite3`.
+
+Команды выполняет уполномоченный администратор под учётной записью сервиса, чтобы SQLite оставалась доступна сервису. Перед первым использованием запустите unit, чтобы systemd создал каталог базы.
+
+```bash
+sudo -u kubeconfig env KUBECONFIG_ISSUER_CONFIG=/etc/kubeconfig-issuer/issuer.ini /usr/bin/python3.8 /opt/kubeconfig-issuer/kebeconfig-issuer.py --create-token ivanovii
+sudo -u kubeconfig env KUBECONFIG_ISSUER_CONFIG=/etc/kubeconfig-issuer/issuer.ini /usr/bin/python3.8 /opt/kubeconfig-issuer/kebeconfig-issuer.py --create-token ivanovii --ttl 15
+sudo -u kubeconfig env KUBECONFIG_ISSUER_CONFIG=/etc/kubeconfig-issuer/issuer.ini /usr/bin/python3.8 /opt/kubeconfig-issuer/kebeconfig-issuer.py --list-tokens
+sudo -u kubeconfig env KUBECONFIG_ISSUER_CONFIG=/etc/kubeconfig-issuer/issuer.ini /usr/bin/python3.8 /opt/kubeconfig-issuer/kebeconfig-issuer.py --revoke-token ivanovii
+```
+
+Команда создания показывает токен один раз и заменяет предыдущий токен для этого имени. Передайте значение пользователю по отдельному доверенному каналу. Пользователь вводит имя AD, пароль и токен. Команда просмотра выводит активные разрешения в JSON без значений токенов.
+
+Сервис проверяет токен и привязку к имени до подключения к AD. Подходящий токен расходует одну попытку перед проверкой AD, включая случаи отказа или недоступности AD. После успешного входа токен атомарно погашается перед подписью. Если после погашения OpenSSL или доставка ответа завершились ошибкой, администратор выпускает новый токен. Ограничение попыток по учётной записи AD продолжает действовать отдельно.
+
+SQLite хранит SHA-256 токена, имя, автора, сроки, статус и счётчик. Идентификатор автора берётся из SUDO_USER при запуске через sudo либо из системной учётной записи процесса. Административные действия ищите в системном журнале по метке `kubeconfig_token_admin`. Аудит веб-запросов сохраняет причину `approval_token_rejected` без значения токена.

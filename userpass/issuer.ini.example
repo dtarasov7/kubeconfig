@@ -21,6 +21,12 @@ ca_cert = /etc/kubeconfig-issuer/ad-ca.pem
 base_dn = OU=Users,DC=example,DC=com
 bind_dn = CN=Kubeconfig Lookup,OU=Service Accounts,DC=example,DC=com
 bind_password = REPLACE_ME
+# Full group DNs, one per line. Indent continuation lines.
+allowed_group_dns = CN=Kubeconfig Users,OU=Groups,DC=example,DC=com
+#    CN=Platform Users,OU=Groups,DC=example,DC=com
+attempts_db = /var/lib/kubeconfig-issuer/attempts.sqlite3
+max_attempts = 3
+attempt_window_seconds = 900
 
 [kubernetes]
 name = production
@@ -32,3 +38,9 @@ client_ca_key = /etc/kubeconfig-issuer/client-ca.key
 api_ca_cert = /etc/kubeconfig-issuer/api-ca.crt
 certificate_days = 365
 openssl = /usr/bin/openssl
+
+[token]
+enabled = true
+lifetime_minutes = 60
+max_failed_attempts = 3
+database = /var/lib/kubeconfig-issuer/tokens.sqlite3

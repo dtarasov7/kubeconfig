@@ -42,6 +42,10 @@ server {
         proxy_set_header Connection close;
         proxy_pass_request_headers off;
         proxy_set_header Origin $http_origin;
+        proxy_set_header Cookie $http_cookie;
+        proxy_set_header Sec-Fetch-Site $http_sec_fetch_site;
+        proxy_set_header Sec-Fetch-Mode $http_sec_fetch_mode;
+        proxy_set_header Sec-Fetch-Dest $http_sec_fetch_dest;
         proxy_set_header Content-Type $content_type;
         proxy_pass https://kubeconfig_issuer;
     }
