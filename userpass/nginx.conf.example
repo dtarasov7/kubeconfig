@@ -36,7 +36,8 @@ server {
         proxy_buffering off;
         proxy_cache off;
         proxy_next_upstream off;
-        proxy_read_timeout 65s;
+        # Allow time for the AD worker (30s) and subsequent OpenSSL commands.
+        proxy_read_timeout 85s;
         proxy_http_version 1.1;
         proxy_set_header Connection close;
         proxy_pass_request_headers off;

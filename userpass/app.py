@@ -1,17 +1,22 @@
+import configparser
 import html
+import json
 import logging
 import ssl
 import subprocess
+import sys
 from functools import partial
 from http import HTTPStatus
+from pathlib import Path
 from urllib.parse import parse_qs
 
-from issuer_common import audit_requests, issue_kubeconfig, load_config, log_startup, page as render_page
+from issuer_common import audit_requests, issue_kubeconfig, kubeconfig_page, load_config, log_startup, page as render_page
 from issuer_common import valid_username, validate_file, serve_backend
 
 
 MAX_FORM_BYTES = 8192
-VERSION = "v1.4.0"
+AUTH_TIMEOUT_SECONDS = 30
+VERSION = "v1.5.0"
 LOG = logging.getLogger(__name__)
 FORM = """
 <form action="/" method="post" accept-charset="UTF-8">
@@ -165,22 +170,18 @@ def report_directory_error(ad, exc, password):
     return f"{exc.stage} — ошибка ({protocol}, порт {ad['port']}, {status}). {hint}"
 
 
-def read_credentials(environ):
-    """Прочитать имя и пароль из тела формы входа.
+def parse_credentials(body):
+    """Извлечь имя и пароль из тела формы в дочернем процессе.
 
     Параметры
-        environ (dict) — окружение WSGI с длиной и потоком тела запроса.
+        body (bytes) — тело POST в формате application/x-www-form-urlencoded.
     Возвращает
         tuple[str, str] с именем пользователя и паролем.
     Исключения
         ValueError при неверном размере, кодировке или составе полей.
     """
-    length = int(environ.get("CONTENT_LENGTH") or "0")
-    if not 0 < length <= MAX_FORM_BYTES:
+    if not 0 < len(body) <= MAX_FORM_BYTES:
         raise ValueError("Invalid body size")
-    body = environ["wsgi.input"].read(length)
-    if len(body) != length:
-        raise ValueError("Incomplete body")
     fields = parse_qs(body.decode("ascii"), keep_blank_values=True, strict_parsing=True,
                       max_num_fields=2, errors="strict")
     if fields.keys() != {"username", "password"}:
@@ -192,6 +193,90 @@ def read_credentials(environ):
     return username, password
 
 
+def authentication_worker():
+    """Проверить форму из stdin и записать в stdout результат без пароля.
+
+    Возвращает код завершения int. При внутреннем сбое записывает только тип ошибки.
+    """
+    logging.basicConfig(level=logging.INFO)
+    try:
+        from ldap3.core.exceptions import LDAPException
+
+        config = configparser.ConfigParser(interpolation=None)
+        config["ad"] = json.loads(sys.stdin.buffer.readline())
+        ad = config["ad"]
+        try:
+            username, password = parse_credentials(sys.stdin.buffer.read(MAX_FORM_BYTES + 1))
+        except ValueError:
+            result = {"status": "invalid_form"}
+        else:
+            try:
+                confirmed = authenticate(ad, username, password)
+            except CredentialsRejected:
+                result = {"status": "invalid_password_or_account_restricted", "username": username}
+            except (DirectoryError, LDAPException, OSError) as exc:
+                result = {"status": "ldap_error", "message": report_directory_error(ad, exc, password)}
+            else:
+                if confirmed is None:
+                    result = {"status": "unknown_or_unusable_account", "username": username}
+                else:
+                    result = {"status": "authenticated", "username": confirmed}
+        print(json.dumps(result, ensure_ascii=True))
+    except Exception as exc:
+        LOG.error("AD authentication worker failed (%s)", type(exc).__name__)
+        return 1
+    return 0
+
+
+def authenticate_in_worker(ad, environ):
+    """Передать форму и настройки AD дочернему процессу через stdin.
+
+    ad (SectionProxy) — настройки AD, environ (dict) — входной запрос WSGI.
+    Возвращает dict с результатом после завершения процесса. При сбое запуска,
+    ожидания или протокола возникают OSError, SubprocessError или RuntimeError.
+    """
+    try:
+        length = int(environ.get("CONTENT_LENGTH") or "0")
+    except ValueError:
+        return {"status": "invalid_form"}
+    if not 0 < length <= MAX_FORM_BYTES:
+        return {"status": "invalid_form"}
+
+    # Поддерживаем запуск установленного app.py и python -m userpass.app из проекта.
+    entrypoint = ["-m", f"{__package__}.app"] if __package__ else [str(Path(__file__).resolve())]
+    # В основном процессе форма остаётся байтами. Ни форма, ни секреты INI не идут в argv.
+    payload = bytearray(json.dumps(dict(ad), ensure_ascii=True), "ascii")
+    payload.append(10)
+    header_size = len(payload)
+    try:
+        payload.extend(environ["wsgi.input"].read(length))
+        if len(payload) != header_size + length:
+            return {"status": "invalid_form"}
+        completed = subprocess.run(
+            [sys.executable, "-B", *entrypoint, "--authenticate"],
+            input=payload, stdout=subprocess.PIPE, close_fds=True,
+            timeout=AUTH_TIMEOUT_SECONDS, check=True,
+        )
+    finally:
+        # Затираем наш буфер, но не управляем внутренними буферами WSGI, TLS и ОС.
+        payload[:] = b"\x00" * len(payload)
+
+    try:
+        result = json.loads(completed.stdout)
+        status = result.get("status")
+        if status == "invalid_form":
+            return result
+        if status in ("authenticated", "invalid_password_or_account_restricted", "unknown_or_unusable_account"):
+            username = result.get("username")
+            if isinstance(username, str) and valid_username(username):
+                return result
+        if status == "ldap_error" and isinstance(result.get("message"), str):
+            return result
+    except (ValueError, AttributeError):
+        pass
+    raise RuntimeError("Invalid AD worker response")
+
+
 def create_app(config=None):
     """Инициализировать WSGI-приложение для входа по паролю AD.
 
@@ -200,10 +285,8 @@ def create_app(config=None):
     Возвращает
         Callable — обработчик запросов WSGI.
     Исключения
-        ImportError при отсутствии ldap3, ошибки чтения или проверки конфигурации.
+        Ошибки чтения или проверки конфигурации.
     """
-    from ldap3.core.exceptions import LDAPException
-
     if config is None:
         config = load_config()
     ad = config["ad"]
@@ -216,6 +299,8 @@ def create_app(config=None):
         validate_file(ad, "ca_cert")
 
     page = partial(render_page, version=VERSION, footer_html=config["web"].get("footer_html", ""))
+
+    certificate_days = config["kubernetes"].getint("certificate_days", fallback=365)
 
     def application(environ, start_response):
         """Показать форму или выдать kubeconfig после LDAPS-аутентификации.
@@ -251,24 +336,32 @@ def create_app(config=None):
             return page(start_response, HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "<p>Откройте форму входа.</p>")
 
         try:
-            username, password = read_credentials(environ)
-        except ValueError:
+            auth = authenticate_in_worker(ad, environ)
+        except subprocess.TimeoutExpired:
+            LOG.error("AD authentication worker exceeded %s seconds", AUTH_TIMEOUT_SECONDS)
+            environ["kubeconfig.failure"] = "authentication_timeout"
+            return page(start_response, HTTPStatus.SERVICE_UNAVAILABLE,
+                        "<p>Превышено время ожидания проверки Active Directory.</p>" + FORM)
+        except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
+            LOG.error("AD authentication worker request failed (%s)", type(exc).__name__)
+            environ["kubeconfig.failure"] = "authentication_worker_error"
+            return page(start_response, HTTPStatus.SERVICE_UNAVAILABLE,
+                        "<p>Не удалось выполнить проверку Active Directory.</p>" + FORM)
+
+        status = auth["status"]
+        if status == "invalid_form":
             environ["kubeconfig.failure"] = "invalid_form"
             return page(start_response, HTTPStatus.BAD_REQUEST, "<p>Проверьте имя и пароль.</p>" + FORM)
-
-        try:
-            username = authenticate(ad, username, password)
-        except CredentialsRejected:
-            environ["kubeconfig.failure"] = "invalid_password_or_account_restricted"
+        if status in ("invalid_password_or_account_restricted", "unknown_or_unusable_account"):
+            environ["kubeconfig.failure"] = status
+            environ["kubeconfig.attempted_username"] = auth["username"]
             return page(start_response, HTTPStatus.FORBIDDEN, "<p>Имя или пароль не подтверждены.</p>" + FORM)
-        except (DirectoryError, LDAPException, OSError) as exc:
+        if status == "ldap_error":
             environ["kubeconfig.failure"] = "ldap_error"
-            message = report_directory_error(ad, exc, password)
+            message = auth["message"]
             return page(start_response, HTTPStatus.SERVICE_UNAVAILABLE, f"<p>{html.escape(message)}</p>" + FORM)
-        if username is None:
-            environ["kubeconfig.failure"] = "unknown_or_unusable_account"
-            return page(start_response, HTTPStatus.FORBIDDEN, "<p>Имя или пароль не подтверждены.</p>" + FORM)
 
+        username = auth["username"]
         try:
             kubeconfig = issue_kubeconfig(config["kubernetes"], username)
         except (ValueError, OSError, subprocess.SubprocessError) as exc:
@@ -276,15 +369,14 @@ def create_app(config=None):
             return page(start_response, HTTPStatus.SERVICE_UNAVAILABLE, "<p>Выпуск сертификата недоступен.</p>" + FORM)
 
         environ["kubeconfig.issued_to"] = username.lower()
-        return page(start_response, HTTPStatus.OK,
-                    '<p><label>Скопируйте содержимое в файл kubeconfig.<br>'
-                    f'<textarea rows="24" cols="76" readonly>{html.escape(kubeconfig)}</textarea>'
-                    '</label></p><p><a href="/">Вернуться к форме</a></p>')
+        return kubeconfig_page(page, start_response, kubeconfig, certificate_days)
 
     log_startup("userpass", VERSION)
-    return audit_requests(application, "userpass", config["kubernetes"].getint("certificate_days", fallback=365))
+    return audit_requests(application, "userpass", certificate_days)
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--authenticate"]:
+        sys.exit(authentication_worker())
     config = load_config()
     serve_backend(config["backend"], create_app(config))

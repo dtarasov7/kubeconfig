@@ -17,7 +17,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import gssapi
 
-from issuer_common import audit_requests, issue_kubeconfig, load_config, log_startup, page as render_page
+from issuer_common import audit_requests, issue_kubeconfig, kubeconfig_page, load_config, log_startup, page as render_page
 from issuer_common import valid_username
 
 
@@ -282,6 +282,8 @@ def create_app():
 
     page = partial(render_page, version=VERSION, footer_html=config["web"].get("footer_html", ""))
 
+    certificate_days = config["kubernetes"].getint("certificate_days", fallback=365)
+
     def application(environ, start_response):
         """Обслужить обмен билета на код или выдачу kubeconfig в браузере.
 
@@ -368,10 +370,7 @@ def create_app():
             # Код уже погашен. При сбое OpenSSL понадобится новый запрос.
             kubeconfig = issue_kubeconfig(config["kubernetes"], username)
             environ["kubeconfig.issued_to"] = username.lower()
-            return page(start_response, HTTPStatus.OK,
-                        '<p><label>Скопируйте содержимое в файл kubeconfig.<br>'
-                        f'<textarea rows="24" cols="76" readonly>{html.escape(kubeconfig)}</textarea>'
-                        '</label></p><p><a href="/">Вернуться к форме</a></p>')
+            return kubeconfig_page(page, start_response, kubeconfig, certificate_days)
         except (sqlite3.Error, OSError, subprocess.SubprocessError) as exc:
             LOG.error("Kerberos kubeconfig request failed (%s)", type(exc).__name__)
             if path == "/token":
@@ -380,4 +379,4 @@ def create_app():
                         '<p>Сервис недоступен. <a href="/">Начните заново</a> позже.</p>')
 
     log_startup("kerberos", VERSION)
-    return audit_requests(application, "kerberos", config["kubernetes"].getint("certificate_days", fallback=365))
+    return audit_requests(application, "kerberos", certificate_days)

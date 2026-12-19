@@ -1,6 +1,7 @@
 import base64
 from datetime import datetime, timezone
 import configparser
+import hashlib
 import html
 import json
 import logging
@@ -10,6 +11,7 @@ import ssl
 import subprocess
 from socketserver import TCPServer
 from wsgiref.simple_server import WSGIRequestHandler, WSGIServer
+from http import HTTPStatus
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
@@ -78,9 +80,8 @@ def log_startup(mode, version):
         mode (str) — имя варианта аутентификации.
         version (str) — версия варианта.
     """
-    logger = logging.getLogger("gunicorn.error")
-    if not logger.hasHandlers():
-        logging.basicConfig(level=logging.INFO)
+    logging.basicConfig(level=logging.INFO)
+    logger = logging.getLogger("kubeconfig")
     logger.info("Kubeconfig issuer (%s) %s started", mode, version)
 
 
@@ -192,7 +193,56 @@ def issue_kubeconfig(cluster, username):
         )
 
 
-def page(start_response, status, content, extra_headers=(), *, version, footer_html=""):
+COPY_STYLE = "#kubeconfig-output { width: 100%; box-sizing: border-box; }"
+COPY_SCRIPT = """
+(() => {
+    const field = document.getElementById("kubeconfig-output");
+    const button = document.getElementById("copy-kubeconfig");
+    const status = document.getElementById("copy-status");
+
+    button.addEventListener("click", async () => {
+        if (navigator.clipboard && window.isSecureContext) {
+            try {
+                await navigator.clipboard.writeText(field.value);
+                status.textContent = "Kubeconfig скопирован.";
+                return;
+            } catch (error) {
+                // Некоторые браузеры запрещают Clipboard API даже в HTTPS.
+            }
+        }
+        field.focus();
+        field.select();
+        try {
+            if (document.execCommand("copy")) {
+                status.textContent = "Kubeconfig скопирован.";
+                return;
+            }
+        } catch (error) {
+            // Если браузер запретил оба способа, текст остаётся выделенным.
+        }
+        status.textContent = "Текст выделен. Нажмите Ctrl+C или ⌘C, чтобы скопировать.";
+    });
+    button.hidden = false;
+})();
+"""
+
+
+def kubeconfig_page(render, start_response, kubeconfig, days):
+    """Показать готовый kubeconfig (str) через render (Callable) с кнопкой копирования.
+
+    start_response (Callable) — функция ответа WSGI, days (int) — срок сертификата.
+    Возвращает list[bytes] со страницей выдачи.
+    """
+    return render(start_response, HTTPStatus.OK,
+                  f'<p>Срок действия клиентского сертификата в днях — <strong>{days}</strong>.</p>'
+                  '<p><label for="kubeconfig-output">Сохраните содержимое в файл kubeconfig.</label></p>'
+                  f'<textarea id="kubeconfig-output" rows="24" wrap="off" readonly>{html.escape(kubeconfig)}</textarea>'
+                  '<p><button id="copy-kubeconfig" type="button" hidden>Скопировать kubeconfig</button> '
+                  '<span id="copy-status" role="status"></span></p>'
+                  '<p><a href="/">Вернуться к форме</a></p>', copy_controls=True)
+
+
+def page(start_response, status, content, extra_headers=(), *, version, footer_html="", copy_controls=False):
     """Сформировать HTML-ответ WSGI с запретом кеширования.
 
     Параметры
@@ -202,19 +252,29 @@ def page(start_response, status, content, extra_headers=(), *, version, footer_h
         extra_headers (Iterable[tuple[str, str]]) — дополнительные заголовки.
         version (str) — версия сервиса для подписи страницы.
         footer_html (str) — доверенный HTML из конфигурации администратора.
+        copy_controls (bool) — включить стили и скрипт для страницы выдачи.
     Возвращает
         list[bytes] с HTML-страницей в UTF-8.
     """
+    policy = "default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
+    style = script = ""
+    if copy_controls:
+        # CSP разрешает только точное содержимое встроенных стилей и скрипта.
+        for directive, source in (("style-src", COPY_STYLE), ("script-src", COPY_SCRIPT)):
+            digest = base64.b64encode(hashlib.sha256(source.encode("utf-8")).digest()).decode("ascii")
+            policy += f"; {directive} 'sha256-{digest}'"
+        style = f"<style>{COPY_STYLE}</style>"
+        script = f"<script>{COPY_SCRIPT}</script>"
     data = ("<!doctype html><html lang=\"ru\"><head><meta charset=\"utf-8\">"
             "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
-            "<title>Создание kubeconfig</title></head><body><main>"
+            f"<title>Создание kubeconfig</title>{style}</head><body><main>"
             f"<h1>Создание kubeconfig</h1>{content}</main>"
-            f"{footer_html}<footer><small>Версия {html.escape(version)}</small></footer></body></html>").encode("utf-8")
+            f"{footer_html}<footer><small>Версия {html.escape(version)}</small></footer>{script}</body></html>").encode("utf-8")
     start_response(f"{status.value} {status.phrase}", [
         ("Content-Type", "text/html; charset=utf-8"), ("Content-Length", str(len(data))),
         ("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff"),
         ("Referrer-Policy", "same-origin"),
-        ("Content-Security-Policy", "default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"),
+        ("Content-Security-Policy", policy),
         *extra_headers,
     ])
     return [data]
@@ -226,7 +286,7 @@ def audit_requests(application, mode, days):
     application (Callable) — приложение, mode (str) — вариант входа,
     days (int) — срок выдаваемого сертификата. Возвращает Callable WSGI.
     """
-    logger = logging.getLogger("gunicorn.error")
+    logger = logging.getLogger("kubeconfig.audit")
 
     def record(outcome, **fields):
         """Записать исход outcome (str) и поля события fields без секретов."""
@@ -255,7 +315,11 @@ def audit_requests(application, mode, days):
             record("issued", username=environ["kubeconfig.issued_to"], certificate_days=days)
         elif status_code is not None and status_code >= 400:
             default_reason = "program_error" if status_code >= 500 else "request_rejected"
-            record("failed", reason=environ.get("kubeconfig.failure", default_reason), http_status=status_code)
+            fields = {}
+            if "kubeconfig.attempted_username" in environ:
+                fields["attempted_username"] = environ["kubeconfig.attempted_username"]
+            record("failed", reason=environ.get("kubeconfig.failure", default_reason),
+                   http_status=status_code, **fields)
         return response
 
     return audited

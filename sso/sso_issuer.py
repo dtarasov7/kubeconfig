@@ -19,7 +19,7 @@ from urllib.parse import parse_qs, quote_plus, urlencode, urlsplit
 import jwt
 from jwt.algorithms import RSAAlgorithm
 
-from issuer_common import audit_requests, issue_kubeconfig, load_config, log_startup, page, serve_backend, valid_username
+from issuer_common import audit_requests, issue_kubeconfig, kubeconfig_page, load_config, log_startup, page, serve_backend, valid_username
 
 
 LOG = logging.getLogger(__name__)
@@ -201,6 +201,8 @@ def create_app(config):
     ):
         raise ValueError("[subjects] expected distinct OIDC subjects mapped to valid Kubernetes usernames")
 
+    certificate_days = config["kubernetes"].getint("certificate_days", fallback=365)
+
     def application(environ, start_response):
         """Обработать WSGI-запрос (dict, Callable) и вернуть list[bytes] со страницей или отказом."""
         path, method = environ["PATH_INFO"], environ["REQUEST_METHOD"]
@@ -260,13 +262,10 @@ def create_app(config):
                                '<p>Выпуск сертификата недоступен. <a href="/">Вернуться к форме</a>.</p>')
 
         environ["kubeconfig.issued_to"] = username.lower()
-        return render_page(start_response, HTTPStatus.OK,
-                           '<p><label>Скопируйте содержимое в файл kubeconfig.<br>'
-                           f'<textarea rows="24" cols="76" readonly>{html.escape(kubeconfig)}</textarea>'
-                           '</label></p><p><a href="/">Вернуться к форме</a></p>')
+        return kubeconfig_page(render_page, start_response, kubeconfig, certificate_days)
 
     log_startup("sso", VERSION)
-    return audit_requests(application, "sso", config["kubernetes"].getint("certificate_days", fallback=365))
+    return audit_requests(application, "sso", certificate_days)
 
 
 if __name__ == "__main__":
