@@ -4,7 +4,7 @@
 
 | Вариант | Версия | Документация |
 | --- | --- | --- |
-| Вход по паролю AD через LDAPS | `v1.7.0` | [Установка и настройка](userpass/README.md) · [История версий](userpass/CHANGELOG.md) |
+| Вход по паролю AD через LDAPS | `v1.8.0` | [Установка и настройка](userpass/README.md) · [История версий](userpass/CHANGELOG.md) |
 | Вход через Kerberos из терминала и одноразовый код в браузере | `v1.4.0` | [Установка и настройка](kerberos/README.md) · [История версий](kerberos/CHANGELOG.md) |
 | Вход через корпоративный SSO по OpenID Connect | `v1.4.0` | [Установка и настройка](sso/README.md) · [История версий](sso/CHANGELOG.md) |
 

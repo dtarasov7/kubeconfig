@@ -22,8 +22,17 @@ base_dn = OU=Users,DC=example,DC=com
 bind_dn = CN=Kubeconfig Lookup,OU=Service Accounts,DC=example,DC=com
 bind_password = REPLACE_ME
 # Full group DNs, one per line. Indent continuation lines.
+# Leave empty or omit to skip the group membership check.
 allowed_group_dns = CN=Kubeconfig Users,OU=Groups,DC=example,DC=com
 #    CN=Platform Users,OU=Groups,DC=example,DC=com
+# Add direct AD groups to the client certificate.
+include_groups = false
+# Use full LDAP DNs instead of group CNs.
+group_use_dn = false
+# Add the ad: prefix to each group name.
+group_ad_prefix = false
+# Remove spaces from each group name.
+group_remove_spaces = false
 attempts_db = /var/lib/kubeconfig-issuer/attempts.sqlite3
 max_attempts = 3
 attempt_window_seconds = 900

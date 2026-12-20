@@ -99,12 +99,13 @@ def valid_username(value):
             and all(char not in forbidden and char.isprintable() for char in value))
 
 
-def issue_kubeconfig(cluster, username):
+def issue_kubeconfig(cluster, username, *, groups=()):
     """Выпустить клиентский сертификат и собрать kubeconfig.
 
     Параметры
         cluster (SectionProxy) — адрес API, параметры CA, срок и путь к OpenSSL.
         username (str) — подтверждённое имя для поля CN.
+        groups — подтверждённые имена групп для отдельных полей O.
     Возвращает
         str с kubeconfig в формате YAML и встроенными сертификатами и ключом.
     Исключения
@@ -114,6 +115,12 @@ def issue_kubeconfig(cluster, username):
     username = username.lower()
     if not valid_username(username):
         raise ValueError("Invalid certificate subject")
+    subject = f"/CN={username}"
+    for group in groups:
+        if not group or "\0" in group or group.startswith("system:"):
+            raise ValueError("Invalid certificate group")
+        escaped_group = group.replace("\\", "\\\\").replace("/", "\\/").replace("+", "\\+")
+        subject += f"/O={escaped_group}"
     days = cluster.getint("certificate_days", fallback=365)
     cluster_name = cluster["name"]
 
@@ -135,13 +142,16 @@ def issue_kubeconfig(cluster, username):
         work = Path(directory)
         spec = work / "openssl.cnf"
         # Профиль разрешает клиентскую аутентификацию и запрещает подпись сертификатов.
-        spec.write_text("[req]\ndistinguished_name = dn\n[dn]\n"
+        # Длинные DN могут превышать стандартный лимит OpenSSL для поля O.
+        group_config = ("openssl_conf = init\n[init]\nstbl_section = strings\n"
+                        "[strings]\norganizationName = min:1,max:2147483647\n") if groups else ""
+        spec.write_text(group_config + "[req]\ndistinguished_name = dn\n[dn]\n"
                         "[client]\nbasicConstraints = critical,CA:FALSE\n"
                         "keyUsage = critical,digitalSignature\n"
                         "extendedKeyUsage = clientAuth\n", encoding="ascii")
         key, csr, cert = (work / name for name in ("client.key", "client.csr", "client.crt"))
         openssl("req", "-new", "-newkey", "rsa:2048", "-nodes", "-utf8", "-sha256",
-                "-config", spec, "-subj", f"/CN={username}", "-keyout", key, "-out", csr)
+                "-config", spec, "-subj", subject, "-keyout", key, "-out", csr)
         # Случайный положительный номер позволяет обойтись без общего файла номеров.
         serial = f"0x{secrets.randbits(159) or 1:x}"
         openssl("x509", "-req", "-in", csr, "-CA", cluster["client_ca_cert"],

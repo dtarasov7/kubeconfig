@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import pwd
+import re
 import secrets
 import sqlite3
 import ssl
@@ -29,7 +30,7 @@ from issuer_common import valid_username, validate_file, serve_backend
 
 MAX_FORM_BYTES = 8192
 AUTH_TIMEOUT_SECONDS = 30
-VERSION = "v1.7.0"
+VERSION = "v1.8.0"
 FORM_COOKIE = "kubeconfig-form"
 RETRY = '<p><a href="/">Открыть новую форму входа</a></p>'
 LOG = logging.getLogger(__name__)
@@ -198,6 +199,40 @@ def directory_failure(stage, exc):
                                   "description": getattr(exc, "description", None)})
 
 
+def certificate_groups(settings, member_of):
+    """Преобразовать значения LDAP memberOf в имена групп для сертификата."""
+    from ldap3.utils.dn import parse_dn
+
+    groups = []
+    use_dn = settings.getboolean("group_use_dn", fallback=False)
+    add_prefix = settings.getboolean("group_ad_prefix", fallback=False)
+    remove_spaces = settings.getboolean("group_remove_spaces", fallback=False)
+    for raw_dn in member_of:
+        name = raw_dn.decode("utf-8")
+        if not use_dn:
+            for attribute, value, separator in parse_dn(name):
+                if attribute.lower() == "cn":
+                    # LDAP экранирует как отдельные символы, так и байты UTF-8.
+                    name = re.sub(rb"\\([0-9a-fA-F]{2}|.)",
+                                  lambda match: bytes.fromhex(match[1].decode("ascii"))
+                                  if len(match[1]) == 2 else match[1],
+                                  value.encode("utf-8")).decode("utf-8")
+                    break
+                if separator != "+":
+                    raise ValueError("Group RDN has no CN")
+        name = name.lower()
+        if remove_spaces:
+            name = name.replace(" ", "")
+        if not name or "\0" in name:
+            raise ValueError("Invalid group name")
+        if add_prefix:
+            name = "ad:" + name
+        if name.startswith("system:"):
+            raise ValueError("Reserved Kubernetes group")
+        groups.append(name)
+    return list(dict.fromkeys(groups))
+
+
 def authenticate(ad, username, password):
     """Найти учётную запись в AD и проверить пароль через LDAP или LDAPS.
 
@@ -206,7 +241,7 @@ def authenticate(ad, username, password):
         username (str) — введённое короткое имя AD.
         password (str) — введённый пароль пользователя.
     Возвращает
-        str с именем sAMAccountName из AD или None, если поиск не дал однозначного результата.
+        Пара из имени sAMAccountName и списка групп или None при неоднозначном поиске.
     Исключения
         CredentialsRejected при отказе AD в пользовательском bind, DirectoryError при сбое LDAP.
     """
@@ -232,11 +267,16 @@ def authenticate(ad, username, password):
         stage = "Поиск учётной записи в AD"
         account_filter = f"(sAMAccountName={escape_filter_chars(username)})"
         group_filters = "".join(f"(memberOf={escape_filter_chars(dn)})"
-                                for dn in ad["allowed_group_dns"].splitlines() if dn.strip())
+                                for dn in ad.get("allowed_group_dns", "").splitlines() if dn.strip())
+        membership_filter = f"(|{group_filters})" if group_filters else ""
+        attributes = ["sAMAccountName", "userAccountControl", "msDS-User-Account-Control-Computed"]
+        include_groups = ad.getboolean("include_groups", fallback=False)
+        if include_groups:
+            attributes.append("memberOf")
         lookup.search(ad["base_dn"],
-                      f"(&(objectCategory=person)(objectClass=user){account_filter}(|{group_filters}))",
+                      f"(&(objectCategory=person)(objectClass=user){account_filter}{membership_filter})",
                       search_scope=SUBTREE,
-                      attributes=["sAMAccountName", "userAccountControl", "msDS-User-Account-Control-Computed"],
+                      attributes=attributes,
                       size_limit=2, time_limit=5)
         result = (lookup.result or {}).get("result")
         if result == 4:  # Число найденных записей превысило лимит поиска LDAP.
@@ -268,6 +308,10 @@ def authenticate(ad, username, password):
             return None
         if not valid_username(account_name):
             return None
+        try:
+            groups = certificate_groups(ad, attributes.get("memberof", [])) if include_groups else []
+        except (ValueError, LDAPException) as exc:
+            raise DirectoryError("Чтение групп учётной записи в AD") from exc
     except (LDAPException, OSError) as exc:
         raise directory_failure(stage, exc) from exc
     finally:
@@ -282,7 +326,7 @@ def authenticate(ad, username, password):
         login = Connection(server, user=entry["dn"], password=password, **options)
         if login.bind():
             reset_attempts(ad, attempt_key)
-            return account_name
+            return account_name, groups
         if (login.result or {}).get("result") == 49:  # AD отклонил пароль или вход для этой записи.
             raise CredentialsRejected()
         raise DirectoryError(stage, login.result)
@@ -392,9 +436,9 @@ def authentication_worker():
                     digest = reserve_token(approval_settings, username.lower(), code)
                 confirmed = authenticate(ad, username, password)
                 if digest is not None and confirmed is not None:
-                    if confirmed.lower() != username.lower():
+                    if confirmed[0].lower() != username.lower():
                         raise AdmissionRejected("approval_token_rejected")
-                    consume_token(approval_settings, confirmed.lower(), digest)
+                    consume_token(approval_settings, confirmed[0].lower(), digest)
             except AdmissionRejected as exc:
                 result = {"status": str(exc), "username": username}
             except CredentialsRejected:
@@ -405,7 +449,8 @@ def authentication_worker():
                 if confirmed is None:
                     result = {"status": "unknown_or_disallowed_account", "username": username}
                 else:
-                    result = {"status": "authenticated", "username": confirmed}
+                    account_name, groups = confirmed
+                    result = {"status": "authenticated", "username": account_name, "groups": groups}
         print(json.dumps(result, ensure_ascii=True))
     except Exception as exc:
         LOG.error("AD authentication worker failed (%s)", type(exc).__name__)
@@ -458,6 +503,10 @@ def authenticate_in_worker(ad, environ, token, approval_settings):
         if status in ("authenticated", "invalid_password_or_account_restricted", "unknown_or_disallowed_account",
                       "disabled_or_locked_account", "attempt_limit", "approval_token_rejected"):
             username = result.get("username")
+            if status == "authenticated":
+                groups = result.get("groups")
+                if not isinstance(groups, list) or not all(isinstance(group, str) for group in groups):
+                    raise ValueError("Invalid AD worker groups")
             if isinstance(username, str) and valid_username(username):
                 return result
         if status == "ldap_error" and isinstance(result.get("message"), str):
@@ -491,12 +540,12 @@ def create_app(config=None):
     from ldap3.utils.dn import parse_dn
 
     groups = [line.strip() for line in ad.get("allowed_group_dns", "").splitlines() if line.strip()]
-    if not groups:
-        raise ValueError("[ad] allowed_group_dns requires at least one group DN")
     for group in groups:
         if len(parse_dn(group)) < 2:
             raise ValueError("[ad] expected a full group DN")
     ad["allowed_group_dns"] = "\n".join(groups)
+    for option in ("include_groups", "group_ad_prefix", "group_use_dn", "group_remove_spaces"):
+        ad.getboolean(option, fallback=False)
     ad.setdefault("attempts_db", "/var/lib/kubeconfig-issuer/attempts.sqlite3")
     ad.setdefault("max_attempts", "3")
     ad.setdefault("attempt_window_seconds", "900")
@@ -609,7 +658,7 @@ def create_app(config=None):
 
         username = auth["username"]
         try:
-            kubeconfig = issue_kubeconfig(config["kubernetes"], username)
+            kubeconfig = issue_kubeconfig(config["kubernetes"], username, groups=auth["groups"])
         except (ValueError, OSError, subprocess.SubprocessError) as exc:
             LOG.error("Certificate issuance failed (%s)", type(exc).__name__)
             return page(start_response, HTTPStatus.SERVICE_UNAVAILABLE, "<p>Выпуск сертификата недоступен.</p>" + RETRY)
