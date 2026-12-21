@@ -27,6 +27,8 @@ The kubeconfig file lets `kubectl` connect to a Kubernetes cluster. The file con
 9. Paste the text into the file.
 10. Save the file.
 
+New approval codes have the format `XXXX-XXXX-XXXX`. Each X is an uppercase English letter or a digit.
+
 Keep the file private. The private key gives access to the cluster with your Kubernetes permissions.
 
 ## Check cluster access

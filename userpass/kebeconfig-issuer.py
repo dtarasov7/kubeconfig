@@ -11,6 +11,7 @@ import re
 import secrets
 import sqlite3
 import ssl
+import string
 import subprocess
 import sys
 import syslog
@@ -30,8 +31,11 @@ from issuer_common import valid_username, validate_file, serve_backend
 
 MAX_FORM_BYTES = 8192
 AUTH_TIMEOUT_SECONDS = 30
-VERSION = "v1.8.0"
+VERSION = "v1.9.0"
 FORM_COOKIE = "kubeconfig-form"
+APPROVAL_ALPHABET = string.ascii_uppercase + string.digits
+# Прежние коды остаются действительными до истечения их срока.
+APPROVAL_CODE = re.compile(r"(?:[A-Z0-9]{4}-){2}[A-Z0-9]{4}|[A-Za-z0-9_-]{32}")
 RETRY = '<p><a href="/">Открыть новую форму входа</a></p>'
 LOG = logging.getLogger(__name__)
 FORM = """
@@ -42,7 +46,7 @@ FORM = """
   <p><label>Пароль<br>
     <input name="password" type="password" autocomplete="current-password" required>
   </label></p>
-  <input type="hidden" name="form_token" value="{token}">
+  {form_token_field}
   {approval_field}
   <button type="submit">Создать kubeconfig</button>
 </form>
@@ -167,7 +171,8 @@ def token_admin(arguments):
         revoked = db.execute("UPDATE approval_tokens SET status = 'revoked' "
                              "WHERE username = ? AND status = 'active'", (username,)).rowcount
         if args.create_token:
-            code = secrets.token_urlsafe(24)
+            code = "-".join("".join(secrets.choice(APPROVAL_ALPHABET) for _ in range(4))
+                            for _ in range(3))
             digest = hashlib.sha256(code.encode("ascii")).hexdigest()
             expires = now + (args.ttl or settings["lifetime_minutes"]) * 60
             expiry_label = datetime.fromtimestamp(expires, timezone.utc).isoformat()
@@ -393,14 +398,13 @@ def parse_credentials(body, token, approval_required=False):
         raise ValueError("Invalid body size")
     fields = parse_qs(body.decode("ascii"), keep_blank_values=True, strict_parsing=True,
                       max_num_fields=4, errors="strict")
-    expected_fields = {"username", "password", "form_token"}
-    if approval_required:
-        expected_fields.add("approval_token")
+    expected_fields = {"username", "password", "approval_token" if approval_required else "form_token"}
     if fields.keys() != expected_fields:
         raise ValueError("Invalid form fields")
-    submitted_token, = fields["form_token"]
-    if not submitted_token.isascii() or not hmac.compare_digest(token, submitted_token):
-        raise ValueError("Invalid browser form token")
+    if not approval_required:
+        submitted_token, = fields["form_token"]
+        if not submitted_token.isascii() or not hmac.compare_digest(token, submitted_token):
+            raise ValueError("Invalid browser form token")
     username, = fields["username"]
     password, = fields["password"]
     if not valid_username(username) or not password or "\0" in password:
@@ -431,7 +435,7 @@ def authentication_worker():
             try:
                 digest = None
                 if approval_settings["enabled"]:
-                    if len(code) != 32 or not code.isascii():
+                    if not APPROVAL_CODE.fullmatch(code):
                         raise AdmissionRejected("approval_token_rejected")
                     digest = reserve_token(approval_settings, username.lower(), code)
                 confirmed = authenticate(ad, username, password)
@@ -554,10 +558,11 @@ def create_app(config=None):
         raise ValueError("[ad] invalid attempt limiter settings")
 
     approval_settings = token_settings(config)
+    approval_required = approval_settings["enabled"]
     approval_field = (
         '<p><label>Одноразовый токен администратора<br>'
         '<input name="approval_token" autocomplete="off" maxlength="32" required></label></p>'
-        if approval_settings["enabled"] else ""
+        if approval_required else ""
     )
     forms = {}
     page = partial(render_page, version=VERSION, footer_html=config["web"].get("footer_html", ""))
@@ -576,6 +581,9 @@ def create_app(config=None):
         if environ["PATH_INFO"] != "/":
             return page(start_response, HTTPStatus.NOT_FOUND, "<p>Страница не найдена.</p>")
         if environ["REQUEST_METHOD"] == "GET":
+            if approval_required:
+                return page(start_response, HTTPStatus.OK,
+                            FORM.format(form_token_field="", approval_field=approval_field))
             now = time.monotonic()
             while forms and next(iter(forms.values())) <= now:
                 forms.pop(next(iter(forms)))
@@ -585,13 +593,16 @@ def create_app(config=None):
             forms[token] = now + 300
             secure = "; Secure" if config["web"]["origin"].startswith("https://") else ""
             cookie = f"{FORM_COOKIE}={token}; Path=/; Max-Age=300; HttpOnly; SameSite=Strict{secure}"
-            return page(start_response, HTTPStatus.OK, FORM.format(token=token, approval_field=approval_field), [("Set-Cookie", cookie)])
+            form_token_field = f'<input type="hidden" name="form_token" value="{token}">'
+            return page(start_response, HTTPStatus.OK,
+                        FORM.format(form_token_field=form_token_field, approval_field=""),
+                        [("Set-Cookie", cookie)])
         if environ["REQUEST_METHOD"] != "POST":
             return page(start_response, HTTPStatus.METHOD_NOT_ALLOWED,
                         "<p>Метод недоступен.</p>", [("Allow", "GET, POST")])
         origin = environ.get("HTTP_ORIGIN")
         expected = config["web"]["origin"]
-        if origin != expected:
+        if not approval_required and origin != expected:
             environ["kubeconfig.failure"] = "origin_mismatch"
             received = origin[:512] if origin else "заголовок отсутствует"
             LOG.warning("Origin rejected expected=%r received=%r", expected, received)
@@ -606,18 +617,20 @@ def create_app(config=None):
             environ["kubeconfig.failure"] = "invalid_content_type"
             return page(start_response, HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "<p>Откройте форму входа.</p>")
 
-        try:
-            cookie = SimpleCookie(environ.get("HTTP_COOKIE", "")).get(FORM_COOKIE)
-        except CookieError:
-            cookie = None
-        token = cookie.value if cookie else ""
-        if (environ.get("HTTP_SEC_FETCH_SITE") != "same-origin"
-                or environ.get("HTTP_SEC_FETCH_MODE") != "navigate"
-                or environ.get("HTTP_SEC_FETCH_DEST") != "document"
-                or forms.pop(token, 0) <= time.monotonic()):
-            environ["kubeconfig.failure"] = "browser_form_required"
-            return page(start_response, HTTPStatus.FORBIDDEN,
-                        "<p>Отправьте новую форму входа из браузера.</p>" + RETRY)
+        token = ""
+        if not approval_required:
+            try:
+                cookie = SimpleCookie(environ.get("HTTP_COOKIE", "")).get(FORM_COOKIE)
+            except CookieError:
+                cookie = None
+            token = cookie.value if cookie else ""
+            if (environ.get("HTTP_SEC_FETCH_SITE") != "same-origin"
+                    or environ.get("HTTP_SEC_FETCH_MODE") != "navigate"
+                    or environ.get("HTTP_SEC_FETCH_DEST") != "document"
+                    or forms.pop(token, 0) <= time.monotonic()):
+                environ["kubeconfig.failure"] = "browser_form_required"
+                return page(start_response, HTTPStatus.FORBIDDEN,
+                            "<p>Отправьте новую форму входа из браузера.</p>" + RETRY)
 
         try:
             auth = authenticate_in_worker(ad, environ, token, approval_settings)
